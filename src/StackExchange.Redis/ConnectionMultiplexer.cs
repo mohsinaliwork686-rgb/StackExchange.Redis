@@ -641,9 +641,9 @@ namespace StackExchange.Redis
             }
         }
 
-        private static async Task<ConnectionMultiplexer> ConnectImplAsync(ConfigurationOptions configuration, TextWriter? writer = null, ServerType? serverType = null, Availability.CircuitBreaker? groupCircuitBreaker = null, bool isGroupMember = false)
+        private static async Task<ConnectionMultiplexer> ConnectImplAsync(ConfigurationOptions configuration, TextWriter? writer = null, ServerType? serverType = null, Availability.CircuitBreaker? groupCircuitBreaker = null, bool isGroupMember = false, EndPointCollection? endpoints = null, bool synchronousConnect = false)
         {
-            IDisposable? killMe = null;
+            ConnectionMultiplexer? killMe = null;
             EventHandler<ConnectionFailedEventArgs>? connectHandler = null;
             ConnectionMultiplexer? muxer = null;
             var configLogger = configuration.LoggerFactory?.CreateLogger<ConnectionMultiplexer>();
@@ -651,13 +651,24 @@ namespace StackExchange.Redis
             try
             {
                 var sw = ValueStopwatch.StartNew();
-                log?.LogInformationConnectingAsync(RuntimeInformation.FrameworkDescription, Utils.GetLibVersion());
+                if (synchronousConnect) log?.LogInformationConnectingSync(RuntimeInformation.FrameworkDescription, Utils.GetLibVersion());
+                else log?.LogInformationConnectingAsync(RuntimeInformation.FrameworkDescription, Utils.GetLibVersion());
 
-                muxer = CreateMultiplexer(configuration, log, serverType, out connectHandler, groupCircuitBreaker: groupCircuitBreaker, isGroupMember: isGroupMember);
+                muxer = CreateMultiplexer(configuration, log, serverType, out connectHandler, endpoints: endpoints, groupCircuitBreaker: groupCircuitBreaker, isGroupMember: isGroupMember);
                 killMe = muxer;
                 Interlocked.Increment(ref muxer._connectAttemptCount);
-                bool configured = await muxer.ReconfigureAsync(first: true, reconfigureAll: false, log, null, "connect").ObserveErrors().ForAwait();
-                if (!configured)
+                var configure = muxer.ReconfigureAsync(first: true, reconfigureAll: false, log, null, "connect").ObserveErrors();
+                if (synchronousConnect && !configure.IsCompleted
+                    && !await configure.TimeoutAfter(muxer.SyncConnectTimeout(true)).ForAwait())
+                {
+                    // The public sync Sentinel boundary retains ConnectImpl's soft timeout, without blocking a
+                    // worker inside the shared async core. Reconfigure keeps running on the returned multiplexer.
+                    var ex = ExceptionFactory.UnableToConnect(muxer, "ConnectTimeout");
+                    if (configuration.AbortOnConnectFail) throw ex;
+                    muxer.LastException = ex;
+                    muxer.Logger?.LogErrorSyncConnectTimeout(ex, ex.Message);
+                }
+                else if (!await configure.ForAwait())
                 {
                     throw ExceptionFactory.UnableToConnect(muxer, muxer.failureMessage);
                 }
@@ -670,7 +681,9 @@ namespace StackExchange.Redis
                     muxer.InitializeSentinel(log);
                 }
 
-                await configuration.AfterConnectAsync(muxer, s => log?.LogInformationAfterConnect(s)).ForAwait();
+                var afterConnect = configuration.AfterConnectAsync(muxer, s => log?.LogInformationAfterConnect(s)).ObserveErrors();
+                if (synchronousConnect) await afterConnect.TimeoutAfter(muxer.SyncConnectTimeout(true)).ForAwait();
+                else await afterConnect.ForAwait();
 
                 log?.LogInformationTotalConnectTime(sw.ElapsedMilliseconds);
 
@@ -679,7 +692,7 @@ namespace StackExchange.Redis
             finally
             {
                 if (connectHandler != null && muxer != null) muxer.ConnectionFailed -= connectHandler;
-                if (killMe != null) try { killMe.Dispose(); } catch { }
+                if (killMe != null) try { await killMe.DisposeAsync().ForAwait(); } catch { }
                 if (log is TextWriterLogger twLogger) twLogger.Release();
             }
         }
@@ -1057,6 +1070,29 @@ namespace StackExchange.Redis
 
                 if (survivor is not null)
                 {
+                    // the identity list is ordered with the deployment's stated dial preference first; when that
+                    // form is a hostname and the survivor dials something else, the node is held by a companion
+                    // address - typically the pod IP from CLUSTER NODES, which may be unreachable from the
+                    // client or reused after a restart (#3309) - and the hostname is also the form TLS can
+                    // validate (#2826). Re-home it: adopt a server at the preferred form and retire the one
+                    // dialing the companion address. Running here, on every applied topology, is what makes the
+                    // preference hold however the companion server came to exist (a MOVED redirect, a NODES-only
+                    // refresh, state inherited from an earlier preference) - not just on first discovery. A
+                    // configured endpoint stays: the user's explicit seed may never be retired.
+                    if (node.PreferredDialEndPoint is DnsEndPoint preferred
+                        && survivor.Provenance != ServerProvenance.Configured
+                        && !Equals(survivor.EndPoint, preferred))
+                    {
+                        // exactForm: the preferred name may still be aliased to the companion server - that
+                        // alias is the state being repaired, so resolution must not follow it here
+                        var adopted = GetServerEndPoint(preferred, ServerProvenance.ClusterTopology, log, exactForm: true);
+                        if (!ReferenceEquals(adopted, survivor))
+                        {
+                            (merge ??= new()).Add(new DuplicateServers(adopted, survivor));
+                            survivor = adopted;
+                        }
+                    }
+
                     survivor.OnSeenInTopology(generation);
                     seen.Add(survivor);
 
@@ -1186,10 +1222,14 @@ namespace StackExchange.Redis
             EndPoint? endpoint,
             ServerProvenance provenance,
             ILogger? log = null,
-            bool activate = true)
+            bool activate = true,
+            bool exactForm = false)
         {
             if (endpoint == null) return null;
-            var server = (ServerEndPoint?)servers[endpoint] ?? TryResolveServerEndPoint(endpoint);
+
+            // exactForm: a server keyed at this endpoint, created if absent, never one reached through an
+            // identity alias - for the caller whose job is to repair what an alias currently points at
+            var server = (ServerEndPoint?)servers[endpoint] ?? (exactForm ? null : TryResolveServerEndPoint(endpoint));
             if (server == null)
             {
                 bool isNew = false;
@@ -1401,7 +1441,13 @@ namespace StackExchange.Redis
                 Trace("heartbeat");
 
                 CheckTopologyRefreshDue(now);
-                if (_isSentinel) CheckManagedPrimariesDemoted();
+                if (_isSentinel)
+                {
+                    CheckManagedPrimariesDemoted();
+                    CheckManagedReplicasDue(now);
+                }
+                ProcessRetiringSubscriptions();
+                RetryFailedSubscriptions();
 
                 var tmp = GetServerSnapshot();
                 int token = 0;
@@ -1509,7 +1555,23 @@ namespace StackExchange.Redis
         /// Compute the hash-slot of a specified key.
         /// </summary>
         /// <param name="key">The key to get a hash slot ID for.</param>
+        [OverloadResolutionPriority(1)] // strings and byte arrays convert implicitly to both RedisKey and RedisChannel; keep binding them to this one
         public int HashSlot(RedisKey key) => ServerSelectionStrategy.HashSlot(key);
+
+        /// <summary>
+        /// Compute the hash-slot of a specified channel, as used by this client to route it in a cluster; this accounts
+        /// for <see cref="ConfigurationOptions.ChannelPrefix"/>, and for key-routed channels (such as
+        /// <see cref="RedisChannel.KeySpaceSingleKey(in RedisKey, int)"/>) being routed by their key.
+        /// </summary>
+        /// <param name="channel">The channel to get a hash slot ID for.</param>
+        /// <remarks>
+        /// This reflects the slot this client routes the channel to (including plain literal and pattern channels,
+        /// where it determines which node the client subscribes on), rather than a server-side slot constraint.
+        /// Returns <c>-1</c> when not connected to a cluster or for multi-node channels (such as
+        /// <see cref="RedisChannel.KeySpacePattern(in RedisKey, int?)"/> and
+        /// <see cref="RedisChannel.KeySpacePrefix(in RedisKey, int?)"/>), which are subscribed on every node.
+        /// </remarks>
+        public int HashSlot(RedisChannel channel) => ServerSelectionStrategy.HashSlot(channel);
 
         internal ServerEndPoint? AnyServer(ServerType serverType, uint startOffset, RedisCommand command, CommandFlags flags, bool allowDisconnected)
         {
@@ -1763,9 +1825,23 @@ namespace StackExchange.Redis
             }
         }
 
+        private int _lastReadOnlyRoleCheckTicks;
+
+        /// <summary>
+        /// Rate limit for <see cref="ServerEndPoint.OnReadOnlyReply"/>: at most one role re-read a second, however
+        /// many writes are refused meanwhile.
+        /// </summary>
+        internal bool TryClaimReadOnlyRoleCheck()
+        {
+            var now = Environment.TickCount;
+            var last = Volatile.Read(ref _lastReadOnlyRoleCheckTicks);
+            if (last != 0 && unchecked(now - last) < 1000) return false;
+            return Interlocked.CompareExchange(ref _lastReadOnlyRoleCheckTicks, now == 0 ? 1 : now, last) == last;
+        }
+
         /// <summary>
         /// Claims the reconfigure gate without running a reconfigure, so that work that must not interleave with
-        /// one (such as <see cref="SwitchPrimary"/> rewriting the endpoint list) can make its pre-checks and its
+        /// one (such as <see cref="SwitchPrimaryAsync"/> rewriting the endpoint list) can make its pre-checks and its
         /// side effects atomic with respect to competing reconfigures. A successful claim MUST be handed to
         /// <see cref="ReconfigureAsync(bool, bool, ILogger, EndPoint, string, bool, CommandFlags, bool)"/> with
         /// <c>claimed: true</c> (which releases it however it exits), or released via
@@ -1875,7 +1951,7 @@ namespace StackExchange.Redis
                     ValueStopwatch? watch = null;
 
                     int iterCount = first ? 2 : 1;
-                    // This is fix for https://github.com/StackExchange/StackExchange.Redis/issues/300
+                    // This is fix for https://github.com/seredis/StackExchange.Redis/issues/300
                     // auto discoverability of cluster nodes is made synchronous.
                     // We try to connect to endpoints specified inside the user provided configuration
                     // and when we encounter an endpoint to which we are able to successfully connect,
@@ -2249,6 +2325,7 @@ namespace StackExchange.Redis
                 var topology = ClusterTopology.From(slots);
                 var clusterEndpoints = new EndPointCollection();
                 HashSet<EndPoint>? listedInSlots = null;
+                Dictionary<EndPoint, EndPoint>? preferredDialForm = null;
 
                 if (topology is not null)
                 {
@@ -2263,7 +2340,17 @@ namespace StackExchange.Redis
 
                         // every name the node answers to, not just the one chosen above: NODES may well
                         // report it under a different form than SLOTS did
-                        foreach (var identity in node.Identities) listedInSlots.Add(identity);
+                        foreach (var identity in node.Identities)
+                        {
+                            listedInSlots.Add(identity);
+
+                            // ...and remember the stated dial preference for each secondary name, so the
+                            // NODES loop below can create a missing node at the form the deployment announced
+                            if (node.PreferredDialEndPoint is DnsEndPoint preferred && !Equals(identity, preferred))
+                            {
+                                (preferredDialForm ??= new())[identity] = preferred;
+                            }
+                        }
                     }
                 }
 
@@ -2289,9 +2376,13 @@ namespace StackExchange.Redis
                         // wait for it. Only the *existence* of a server was ever checked here, which a node
                         // in this state fails - a replica of a shard we have not reached yet is created by
                         // its primary's genealogy pass, and that has not run. Registering it inert then left
-                        // it waited on but undialled, for the whole ConnectTimeout (#3232)
-                        log?.LogInformationRegisteringSlotMapNode(new(node.EndPoint));
-                        GetServerEndPoint(node.EndPoint, ServerProvenance.ClusterTopology, log);
+                        // it waited on but undialled, for the whole ConnectTimeout (#3232).
+                        // Created at the announced dial form where the deployment prefers hostnames: the form
+                        // NODES reports here may be a companion pod IP not reachable from the client (#3309)
+                        EndPoint dial = node.EndPoint;
+                        if (preferredDialForm is not null && preferredDialForm.TryGetValue(dial, out var announced)) dial = announced;
+                        log?.LogInformationRegisteringSlotMapNode(new(dial));
+                        GetServerEndPoint(dial, ServerProvenance.ClusterTopology, log);
                     }
                     else
                     {
@@ -2618,8 +2709,10 @@ namespace StackExchange.Redis
                         break;
                 }
 
-                // If we're not allowed to queue while disconnected, we'll bomb out below.
-                if (!server.IsConnected && !RawConfig.BacklogPolicy.QueueWhileDisconnected)
+                // If we're not allowed to queue while disconnected, we'll bomb out below. IsConnected only describes the
+                // interactive connection, so it says nothing about a message bound for the subscription connection: that
+                // bridge applies the same policy itself when written to (QueueOrFailMessage), against its own state.
+                if (!message.IsForSubscriptionBridge && !server.IsConnected && !RawConfig.BacklogPolicy.QueueWhileDisconnected)
                 {
                     // Well, that's no use!
                     server = null;
@@ -3003,9 +3096,12 @@ namespace StackExchange.Redis
 
         private Task[] QuitAllServers()
         {
-            var quits = new Task[2 * servers.Count];
+            Task[] quits;
             lock (servers)
             {
+                // sized under the lock that guards additions: a server added between reading the count and taking
+                // the lock (e.g. a redirect still being resolved while we dispose) would otherwise overrun the array
+                quits = new Task[2 * servers.Count];
                 var iter = servers.GetEnumerator();
                 int index = 0;
                 while (iter.MoveNext())
@@ -3018,8 +3114,9 @@ namespace StackExchange.Redis
             return quits;
         }
 
+        // a read: asking for a connection's id must not open that connection (GetBridge creates by default)
         long? IInternalConnectionMultiplexer.GetConnectionId(EndPoint endPoint, ConnectionType type)
-            => TryResolveServerEndPoint(endPoint)?.GetBridge(type)?.ConnectionId;
+            => TryResolveServerEndPoint(endPoint)?.GetBridge(type, create: false)?.ConnectionId;
 
         internal uint UpdateLatency()
         {

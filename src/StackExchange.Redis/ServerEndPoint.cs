@@ -66,6 +66,15 @@ namespace StackExchange.Redis
         private ServerType serverType;
         private TracerKeyCache? tracerKeyCache;
         private volatile UnselectableFlags unselectableReasons;
+
+        /// <summary>
+        /// How long a replica that answered <c>LOADING</c> stays out of selection before a command may try it
+        /// again. A reply that proves the server is no longer loading clears this early.
+        /// </summary>
+        internal const int LoadingProbeIntervalMilliseconds = 2000;
+
+        // tick count until which this server is left out of selection because it answered LOADING; 0 means not suppressed
+        private int _loadingSuppressedUntil;
         private Version version;
 
         internal void ResetNonConnected()
@@ -271,6 +280,12 @@ namespace StackExchange.Redis
         {
             get => isReplica;
             set => SetConfig(ref isReplica, value);
+        }
+
+        internal void MarkAsReplicaWithoutReconfigure()
+        {
+            Volatile.Write(ref isReplica, true);
+            ClearMemoized();
         }
 
         public bool ReplicaReadOnly
@@ -968,8 +983,28 @@ namespace StackExchange.Redis
 
         internal UnselectableFlags GetUnselectableFlags() => unselectableReasons;
 
+        /// <summary>
+        /// Leave this server out of selection until <see cref="LoadingProbeIntervalMilliseconds"/> have passed.
+        /// Refreshed on every <c>LOADING</c> reply, so a replica that is still loading stays out.
+        /// </summary>
+        internal void SuppressWhileLoading()
+        {
+            var until = unchecked(Environment.TickCount + LoadingProbeIntervalMilliseconds);
+            if (until == 0) until = 1; // 0 is the "not suppressed" sentinel
+            Volatile.Write(ref _loadingSuppressedUntil, until);
+        }
+
+        private bool IsLoadingSuppressed()
+        {
+            var until = Volatile.Read(ref _loadingSuppressedUntil);
+            return until != 0 && unchecked(Environment.TickCount - until) < 0;
+        }
+
         internal bool IsSelectable(RedisCommand command, bool allowDisconnected = false)
         {
+            // Skip while the LOADING probe window is open (including a primary that was just promoted).
+            if (IsLoadingSuppressed()) return false;
+
             // Until we've connected at least once, we're going to have a DidNotRespond unselectable reason present
             var bridge = unselectableReasons == 0 || (allowDisconnected && unselectableReasons == UnselectableFlags.DidNotRespond)
                 ? GetBridge(command, true)
@@ -1071,6 +1106,9 @@ namespace StackExchange.Redis
         /// most once per interval until something changes, which is what makes recovery eventual rather than
         /// lucky.
         /// </para>
+        /// <para>
+        /// Not under sentinel: there, the sentinel owner follows the topology (see the comment in the body).
+        /// </para>
         /// </remarks>
         internal void OnRepeatedConnectFailure(int consecutiveFailures)
         {
@@ -1078,6 +1116,13 @@ namespace StackExchange.Redis
 
             // nothing to learn about an endpoint we have already decided to let go of
             if ((unselectableReasons & UnselectableFlags.Retiring) != 0) return;
+
+            // Under sentinel, sentinel is what can say a node has gone, not a re-read of the endpoints we already hold;
+            // the sentinel owner's replica reconcile and primary recovery act on it. A re-read here would not merely be
+            // wasted: it dials this same dead node, so it holds the reconfigure gate for up to a connect timeout, and
+            // repeated every interval that starves the replica reconcile - which stands aside while the gate is held -
+            // so the dead replica is never retired.
+            if (Multiplexer.IsSentinelManaged) return;
 
             var interval = Math.Max(Multiplexer.RawConfig.ConfigCheckSeconds, 5) * 1000;
             var now = Environment.TickCount;
@@ -1125,9 +1170,6 @@ namespace StackExchange.Redis
                 {
                     // Clear the unselectable flag ASAP since we are open for business
                     ClearUnselectable(UnselectableFlags.DidNotRespond);
-
-                    // whatever a handoff pointed us at, we are connected now: resume normal resolution
-                    ClearHandoffTarget();
 
                     // is *this specific* connection using RESP3? (without reference to config preferences)
                     bool isResp3 = connection?.Protocol is >= RedisProtocol.Resp3;
@@ -1207,6 +1249,57 @@ namespace StackExchange.Redis
                 return true;
             }
             return false;
+        }
+
+        internal async ValueTask<bool> CheckInfoReplicationAsync()
+        {
+            if (!version.IsAtLeast(RedisFeatures.v2_8_0) || !Multiplexer.CommandMap.IsAvailable(RedisCommand.INFO)
+                || GetBridge(ConnectionType.Interactive, false) is not PhysicalBridge bridge) return false;
+
+            var msg = Message.Create(-1, CommandFlags.FireAndForget | CommandFlags.NoRedirect, RedisCommand.INFO, RedisLiterals.replication);
+            msg.SetInternalCall();
+            msg.SetSource(ResultProcessor.AutoConfigure, null);
+            if (await bridge.TryWriteAsync(msg, isReplica, bypassBacklog: true).ForAwait() != WriteResult.Success) return false;
+            lastInfoReplicationCheckTicks = Environment.TickCount;
+            ResetExponentiallyReplicationCheck();
+            return true;
+        }
+
+        /// <summary>
+        /// Called when this node refuses a command with <c>READONLY</c>. If we are still treating it as a primary,
+        /// our view of the roles is stale: typically a switch with no dropped connection (<c>REPLICAOF</c>), which
+        /// otherwise goes unnoticed until the next periodic <c>INFO replication</c> - and every write until then is
+        /// refused. Not used for a sentinel-managed connection, which marks the node as a replica and lets the sentinel
+        /// heartbeat resolve the primary instead.
+        /// </summary>
+        /// <remarks>
+        /// Re-reads the role of every connected node, not just this one: if it was demoted, another node was
+        /// presumably promoted, and we already think that one is a replica - a reconfigure does not re-read the role
+        /// of a node it is already connected to, so it would find no primary. A role change then triggers the usual
+        /// reconfigure. At most once a second per multiplexer, since every refused write reports here.
+        /// </remarks>
+        internal void OnReadOnlyReply()
+        {
+            // a known replica refusing a write is expected; and cluster replicas answer MOVED, not READONLY
+            if (isReplica || isDisposed || serverType == ServerType.Cluster) return;
+            if (!Multiplexer.TryClaimReadOnlyRoleCheck()) return;
+
+            Multiplexer.Logger?.LogInformationReadOnlyFromPrimary(new(this));
+
+            // off the read loop: this runs while processing a reply
+            ThreadPool.QueueUserWorkItem(
+                static state =>
+                {
+                    var muxer = (ConnectionMultiplexer)state!;
+                    foreach (var server in muxer.GetServerSnapshot())
+                    {
+                        if (server.ServerType != ServerType.Sentinel && server.IsConnected && !server.IsDisposed)
+                        {
+                            server.CheckInfoReplication();
+                        }
+                    }
+                },
+                Multiplexer);
         }
 
         private int lastInfoReplicationCheckTicks;
@@ -1386,31 +1479,36 @@ namespace StackExchange.Redis
         /// <summary>
         /// Lazily creates (and starts connecting) the bridge in <paramref name="field"/>, safely against a concurrent
         /// caller doing the same - e.g. <c>ActivateServer</c> on the caller's thread racing <c>OnFullyEstablished</c>
-        /// on an IO thread. A bridge connects as soon as it is created, so a plain <c>??=</c> that loses the race
-        /// leaks a second, unreferenced connection to the server.
+        /// on an IO thread.
         /// </summary>
+        /// <remarks>
+        /// The bridge is published to <paramref name="field"/> <i>before</i> it starts connecting, and only the
+        /// winner of the publish connects. Connecting first lets the handshake complete before the field is set
+        /// (against a fast server, or when this thread is descheduled), and the completion paths identify the
+        /// connection by comparing its bridge with these fields (<see cref="OnFullyEstablished"/>): an interactive
+        /// connection that is not yet <c>interactive</c> skips its per-connection setup, such as reconciling the
+        /// maintenance-notification opt-in - leaving a refused <see cref="MaintenanceNotificationMode.Enabled"/>
+        /// connection usable, or a RESP2 downgrade reported as having notifications. Publishing first also means a
+        /// lost race never opens a connection only to close it again.
+        /// </remarks>
         private PhysicalBridge? GetOrCreateBridge(ref PhysicalBridge? field, ConnectionType type, ILogger? log)
         {
             var existing = Volatile.Read(ref field);
             if (existing is not null) return existing;
 
-            var created = CreateBridge(type, log);
-            if (created is null) return null;
+            if (Multiplexer.IsDisposed) return null;
+            var created = new PhysicalBridge(this, type, Multiplexer.TimeoutMilliseconds);
 
             existing = Interlocked.CompareExchange(ref field, created, null);
-            if (existing is null) return created;
+            if (existing is not null)
+            {
+                created.Dispose(); // lost the race: use the winner; this one never connected
+                return existing;
+            }
 
-            created.Dispose(); // lost the race: use the winner, and close the connection we started
-            return existing;
-        }
-
-        private PhysicalBridge? CreateBridge(ConnectionType type, ILogger? log)
-        {
-            if (Multiplexer.IsDisposed) return null;
             Multiplexer.Trace(type.ToString());
-            var bridge = new PhysicalBridge(this, type, Multiplexer.TimeoutMilliseconds);
-            bridge.TryConnect(log);
-            return bridge;
+            created.TryConnect(log);
+            return created;
         }
 
         /// <summary>
