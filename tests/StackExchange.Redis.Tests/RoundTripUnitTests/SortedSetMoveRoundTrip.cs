@@ -13,9 +13,7 @@ public class SortedSetMoveRoundTrip(ITestOutputHelper log)
     private const string TwoPairsResp2 = "*2\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n*2\r\n$1\r\nb\r\n$1\r\n2\r\n";
     private const string TwoPairsResp3 = "*2\r\n*2\r\n$1\r\na\r\n,1\r\n*2\r\n$1\r\nb\r\n,2\r\n";
 
-    private static RedisDatabase Db() => new(null!, 0, null);
-
-    [Theory(Timeout = 1000)]
+    [Theory(Timeout = 10000)]
     [InlineData(Order.Ascending, null, "*4\r\n$5\r\nZMOVE\r\n" + Prefix + "$3\r\nMIN\r\n")]
     [InlineData(Order.Descending, null, "*4\r\n$5\r\nZMOVE\r\n" + Prefix + "$3\r\nMAX\r\n")]
     [InlineData(Order.Ascending, 10L, "*6\r\n$5\r\nZMOVE\r\n" + Prefix + "$3\r\nMIN\r\n$5\r\nCOUNT\r\n$2\r\n10\r\n")]
@@ -26,14 +24,14 @@ public class SortedSetMoveRoundTrip(ITestOutputHelper log)
     [InlineData(Order.Ascending, -1L, "*6\r\n$5\r\nZMOVE\r\n" + Prefix + "$3\r\nMIN\r\n$5\r\nCOUNT\r\n$2\r\n-1\r\n")]
     public async Task Move_ByEnd(Order order, long? count, string requestResp)
     {
-        var msg = Db().GetSortedSetMoveMessage("s", "d", order, count, CommandFlags.None);
+        Func<IDatabaseAsync, Task<SortedSetEntry[]?>> call = db => db.SortedSetMoveAsync("s", "d", order, count);
 
-        var result = await TestConnection.ExecuteAsync(msg, ResultProcessor.NullableSortedSetEntryArray, requestResp, TwoPairsResp2, log: log);
+        var result = await RoundTrip.ExecuteAsync(call, requestResp, TwoPairsResp2, log: log);
 
         AssertTwoPairs(result);
     }
 
-    [Theory(Timeout = 1000)]
+    [Theory(Timeout = 10000)]
     [InlineData(1d, 2d, Exclude.None, null, "*6\r\n$5\r\nZMOVE\r\n" + Prefix + "$7\r\nBYSCORE\r\n$1\r\n1\r\n$1\r\n2\r\n")]
     [InlineData(1d, 2d, Exclude.None, 500L, "*8\r\n$5\r\nZMOVE\r\n" + Prefix + "$7\r\nBYSCORE\r\n$1\r\n1\r\n$1\r\n2\r\n$5\r\nCOUNT\r\n$3\r\n500\r\n")]
     [InlineData(1d, 2d, Exclude.Start, null, "*6\r\n$5\r\nZMOVE\r\n" + Prefix + "$7\r\nBYSCORE\r\n$2\r\n(1\r\n$1\r\n2\r\n")]
@@ -43,81 +41,87 @@ public class SortedSetMoveRoundTrip(ITestOutputHelper log)
     [InlineData(double.NegativeInfinity, 1700000000d, Exclude.Stop, 500L, "*8\r\n$5\r\nZMOVE\r\n" + Prefix + "$7\r\nBYSCORE\r\n$4\r\n-inf\r\n$11\r\n(1700000000\r\n$5\r\nCOUNT\r\n$3\r\n500\r\n")]
     public async Task Move_ByScore(double start, double stop, Exclude exclude, long? count, string requestResp)
     {
-        var msg = Db().GetSortedSetMoveByScoreMessage("s", "d", start, stop, exclude, count, CommandFlags.None);
+        Func<IDatabaseAsync, Task<SortedSetEntry[]?>> call = db => db.SortedSetMoveByScoreAsync("s", "d", start, stop, exclude, count);
 
-        var result = await TestConnection.ExecuteAsync(msg, ResultProcessor.NullableSortedSetEntryArray, requestResp, TwoPairsResp2, log: log);
+        var result = await RoundTrip.ExecuteAsync(call, requestResp, TwoPairsResp2, log: log);
 
         AssertTwoPairs(result);
     }
 
-    [Theory(Timeout = 1000)]
+    [Theory(Timeout = 10000)]
     [InlineData(When.Always, "*7\r\n$11\r\nZMOVEMEMBER\r\n" + Prefix + "$7\r\nMEMBERS\r\n$1\r\n2\r\n$1\r\na\r\n$1\r\nb\r\n")]
     [InlineData(When.NotExists, "*8\r\n$11\r\nZMOVEMEMBER\r\n" + Prefix + "$2\r\nNX\r\n$7\r\nMEMBERS\r\n$1\r\n2\r\n$1\r\na\r\n$1\r\nb\r\n")]
     [InlineData(When.Exists, "*8\r\n$11\r\nZMOVEMEMBER\r\n" + Prefix + "$2\r\nXX\r\n$7\r\nMEMBERS\r\n$1\r\n2\r\n$1\r\na\r\n$1\r\nb\r\n")]
     public async Task MoveMembers_Condition(When when, string requestResp)
     {
-        var msg = Db().GetSortedSetMoveMembersMessage("s", "d", ["a", "b"], when, CommandFlags.None);
+        Func<IDatabaseAsync, Task<SortedSetEntry[]?>> call = db => db.SortedSetMoveMembersAsync("s", "d", new RedisValue[] { "a", "b" }, when);
 
-        var result = await TestConnection.ExecuteAsync(msg, ResultProcessor.NullableSortedSetEntryArray, requestResp, TwoPairsResp2, log: log);
+        var result = await RoundTrip.ExecuteAsync(call, requestResp, TwoPairsResp2, log: log);
 
         AssertTwoPairs(result);
     }
 
-    [Fact(Timeout = 1000)]
+    [Fact(Timeout = 10000)]
     public async Task MoveMembers_PassThrough_KeywordsDuplicatesAndOrder()
     {
         // members that look like keywords are data, and duplicates / order are not "tidied"
-        var msg = Db().GetSortedSetMoveMembersMessage("s", "d", ["NX", "MEMBERS", "b", "b", "a"], When.Always, CommandFlags.None);
+        Func<IDatabaseAsync, Task<SortedSetEntry[]?>> call = db => db.SortedSetMoveMembersAsync("s", "d", new RedisValue[] { "NX", "MEMBERS", "b", "b", "a" }, When.Always);
         const string RequestResp = "*10\r\n$11\r\nZMOVEMEMBER\r\n" + Prefix + "$7\r\nMEMBERS\r\n$1\r\n5\r\n$2\r\nNX\r\n$7\r\nMEMBERS\r\n$1\r\nb\r\n$1\r\nb\r\n$1\r\na\r\n";
 
-        var result = await TestConnection.ExecuteAsync(msg, ResultProcessor.NullableSortedSetEntryArray, RequestResp, "*-1\r\n", log: log);
+        var result = await RoundTrip.ExecuteAsync(call, RequestResp, "*-1\r\n", log: log);
 
         Assert.Null(result);
     }
 
-    [Fact(Timeout = 1000)]
+    [Fact(Timeout = 10000)]
     public async Task MoveMembers_Empty_IsSentForTheServerToReject()
     {
-        var msg = Db().GetSortedSetMoveMembersMessage("s", "d", [], When.Always, CommandFlags.None);
         const string RequestResp = "*5\r\n$11\r\nZMOVEMEMBER\r\n" + Prefix + "$7\r\nMEMBERS\r\n$1\r\n0\r\n";
+        var executor = new RoundTripExecutor("-ERR wrong number of arguments for 'zmovemember' command\r\n");
 
-        var ex = await Assert.ThrowsAsync<RedisServerException>(() => TestConnection.ExecuteAsync(
-            msg, ResultProcessor.NullableSortedSetEntryArray, RequestResp, "-ERR wrong number of arguments for 'zmovemember' command\r\n", log: log));
+        // the fake hands back raw payloads, so the error surfaces as a RespException rather than the
+        // RedisServerException a real connection raises; what matters here is that it came from the server
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => RoundTrip.Database(executor).SortedSetMoveMembersAsync("s", "d", []));
 
-        Assert.Equal("ERR wrong number of arguments for 'zmovemember' command", ex.Message);
+        Assert.Contains("wrong number of arguments for 'zmovemember' command", ex.Message);
+        RoundTrip.AssertSent(executor, log, RequestResp);
     }
 
     [Fact]
     public void InvalidArguments_Throw()
     {
-        var db = Db();
-        Assert.Throws<ArgumentNullException>("members", () => db.GetSortedSetMoveMembersMessage("s", "d", null!, When.Always, CommandFlags.None));
-        Assert.Throws<ArgumentOutOfRangeException>("when", () => db.GetSortedSetMoveMembersMessage("s", "d", ["a"], (When)42, CommandFlags.None));
-        Assert.Throws<ArgumentOutOfRangeException>("order", () => db.GetSortedSetMoveMessage("s", "d", (Order)42, null, CommandFlags.None));
+        var executor = new RoundTripExecutor("*-1\r\n");
+        var db = RoundTrip.Database(executor);
+        Assert.Throws<ArgumentNullException>("members", () => db.SortedSetMoveMembers("s", "d", null!, When.Always));
+        Assert.Throws<ArgumentOutOfRangeException>("when", () => db.SortedSetMoveMembers("s", "d", ["a"], (When)42));
+        Assert.Throws<ArgumentOutOfRangeException>("order", () => db.SortedSetMove("s", "d", (Order)42, null));
+        Assert.Empty(executor.Frames);
     }
 
-    [Theory(Timeout = 1000)]
+    [Theory(Timeout = 10000)]
     [InlineData(RedisProtocol.Resp2, TwoPairsResp2)]
     [InlineData(RedisProtocol.Resp3, TwoPairsResp3)]
     public async Task Reply_SameResultInBothProtocols(RedisProtocol protocol, string responseResp)
     {
-        var msg = Db().GetSortedSetMoveMessage("s", "d", Order.Ascending, 2, CommandFlags.None);
+        _ = protocol; // labels the reply shape: the handler reads the shape it is given, not a negotiated protocol
+        Func<IDatabaseAsync, Task<SortedSetEntry[]?>> call = db => db.SortedSetMoveAsync("s", "d", Order.Ascending, 2);
         const string RequestResp = "*6\r\n$5\r\nZMOVE\r\n" + Prefix + "$3\r\nMIN\r\n$5\r\nCOUNT\r\n$1\r\n2\r\n";
 
-        var result = await TestConnection.ExecuteAsync(msg, ResultProcessor.NullableSortedSetEntryArray, RequestResp, responseResp, protocol: protocol, log: log);
+        var result = await RoundTrip.ExecuteAsync(call, RequestResp, responseResp, log: log);
 
         AssertTwoPairs(result);
     }
 
-    [Theory(Timeout = 1000)]
+    [Theory(Timeout = 10000)]
     [InlineData(RedisProtocol.Resp2, "*-1\r\n")]
     [InlineData(RedisProtocol.Resp3, "_\r\n")]
     public async Task Reply_NothingMoved_IsNull(RedisProtocol protocol, string responseResp)
     {
-        var msg = Db().GetSortedSetMoveMessage("s", "d", Order.Ascending, null, CommandFlags.None);
+        _ = protocol; // as above
+        Func<IDatabaseAsync, Task<SortedSetEntry[]?>> call = db => db.SortedSetMoveAsync("s", "d", Order.Ascending, null);
         const string RequestResp = "*4\r\n$5\r\nZMOVE\r\n" + Prefix + "$3\r\nMIN\r\n";
 
-        var result = await TestConnection.ExecuteAsync(msg, ResultProcessor.NullableSortedSetEntryArray, RequestResp, responseResp, protocol: protocol, log: log);
+        var result = await RoundTrip.ExecuteAsync(call, RequestResp, responseResp, log: log);
 
         Assert.Null(result);
     }

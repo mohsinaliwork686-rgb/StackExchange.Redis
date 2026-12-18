@@ -5,43 +5,48 @@ using Xunit;
 namespace StackExchange.Redis.Tests;
 
 /// <summary>
-/// A message that carries a key must report that key's hash slot, or a cluster client sends it to an arbitrary node
+/// A command that carries a key must report that key's hash slot, or a cluster client sends it to an arbitrary node
 /// and leans on <c>-MOVED</c>: an extra round trip in the usual case, and a failure under
-/// <see cref="CommandFlags.NoRedirect"/>. <c>INCREX</c> and <c>ARGREP</c> both shipped without one.
+/// <see cref="CommandFlags.NoRedirect"/>. The v3 core's <c>INCREX</c> and <c>ARGREP</c> messages both shipped
+/// without one (#3352); in the core the key append itself folds the slot, and these pin that.
 /// </summary>
 public class KeyedMessageSlotTests(ITestOutputHelper output) : TestBase(output)
 {
-    private static readonly ServerSelectionStrategy Cluster = new(null!) { ServerType = ServerType.Cluster };
-
-    private static void AssertRoutedByKey(Message message, RedisKey key)
+    private static (RespDatabaseContext Context, FakeExecutor Executor) CreateCluster(params string[] replies)
     {
-        var expected = Cluster.HashSlot(key);
+        var executor = new FakeExecutor(replies);
+        var context = new RespDatabaseContext(new RespContext(serverType: ServerType.Cluster).WithExecutor(executor));
+        return (context, executor);
+    }
+
+    private static void AssertRoutedByKey(FakeExecutor executor, RedisKey key)
+    {
+        var expected = ServerSelectionStrategy.GetHashSlot(key);
         Assert.NotEqual(ServerSelectionStrategy.NoSlot, expected);
-        Assert.Equal(expected, message.GetHashSlot(Cluster));
+        Assert.Equal(expected, Assert.Single(executor.Slots));
     }
 
     [Fact]
-    public void Increx_Int64_IsRoutedByKey()
+    public async Task Increx_IsRoutedByKey()
     {
-        RedisKey key = "some-counter";
-        var msg = new RedisDatabase.IncrexInt64Message(0, CommandFlags.None, key, 1, null, null, default, IncrementOptions.None);
-        AssertRoutedByKey(msg, key);
-        Assert.Equal("INCREX some-counter", msg.CommandAndKey);
+        var (db, executor) = CreateCluster("*2\r\n:5\r\n:5\r\n");
+        var expiry = Expiration.CreateOrKeepTtl(TimeSpan.FromMinutes(1), keepTtl: false);
+
+        var result = await db.Strings.IncrementAsync("some-counter", 5, expiry);
+
+        Assert.Equal(5, result.Value);
+        AssertRoutedByKey(executor, "some-counter");
     }
 
     [Fact]
-    public void Increx_Double_IsRoutedByKey()
+    public async Task ArrayGrep_IsRoutedByKey()
     {
-        RedisKey key = "some-counter";
-        var msg = new RedisDatabase.IncrexDoubleMessage(0, CommandFlags.None, key, 1.5, null, null, default, IncrementOptions.None);
-        AssertRoutedByKey(msg, key);
-    }
+        var (db, executor) = CreateCluster("*1\r\n:0\r\n");
 
-    [Fact]
-    public void ArrayGrep_IsRoutedByKey()
-    {
-        RedisKey key = "some-array";
-        AssertRoutedByKey(CreateGrep().CreateMessage(0, key, CommandFlags.None), key);
+        using var found = await db.Arrays.GrepAsync("some-array", CreateGrep());
+
+        Assert.Equal(1, found.Span.Length);
+        AssertRoutedByKey(executor, "some-array");
     }
 
     private static ArrayGrepRequest CreateGrep()

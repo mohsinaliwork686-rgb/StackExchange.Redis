@@ -13,7 +13,7 @@ public class SortedSetMove(ITestOutputHelper log) : ResultProcessorUnitTest(log)
     {
         var resp = "*2\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n*2\r\n$1\r\nb\r\n$3\r\n2.5\r\n";
 
-        var result = Execute(resp, ResultProcessor.NullableSortedSetEntryArray);
+        var result = Execute(resp, SortedSets.MoveHandler.Array);
 
         Assert.NotNull(result);
         Assert.Equal(2, result.Length);
@@ -28,7 +28,7 @@ public class SortedSetMove(ITestOutputHelper log) : ResultProcessorUnitTest(log)
     {
         var resp = "*2\r\n*2\r\n$1\r\na\r\n,1\r\n*2\r\n$1\r\nb\r\n,2.5\r\n";
 
-        var result = Execute(resp, ResultProcessor.NullableSortedSetEntryArray, protocol: RedisProtocol.Resp3);
+        var result = Execute(resp, SortedSets.MoveHandler.Array);
 
         Assert.NotNull(result);
         Assert.Equal(2, result.Length);
@@ -45,7 +45,7 @@ public class SortedSetMove(ITestOutputHelper log) : ResultProcessorUnitTest(log)
         // flat [member, score] list that ZPOPMIN sends
         var resp = "*1\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n";
 
-        var result = Execute(resp, ResultProcessor.NullableSortedSetEntryArray);
+        var result = Execute(resp, SortedSets.MoveHandler.Array);
 
         var entry = Assert.Single(result!);
         Assert.Equal("a", entry.Element);
@@ -57,7 +57,8 @@ public class SortedSetMove(ITestOutputHelper log) : ResultProcessorUnitTest(log)
     [InlineData("*2\r\n*2\r\n$1\r\na\r\n,-inf\r\n*2\r\n$1\r\nb\r\n,inf\r\n", RedisProtocol.Resp3)]
     public void InfiniteScores(string resp, RedisProtocol protocol)
     {
-        var result = Execute(resp, ResultProcessor.NullableSortedSetEntryArray, protocol: protocol);
+        _ = protocol; // labels the reply shape; the handler reads what it is given
+        var result = Execute(resp, SortedSets.MoveHandler.Array);
 
         Assert.NotNull(result);
         Assert.Equal(double.NegativeInfinity, result[0].Score);
@@ -70,24 +71,24 @@ public class SortedSetMove(ITestOutputHelper log) : ResultProcessorUnitTest(log)
         // MAX replies highest-first; the order is part of the reply
         var resp = "*3\r\n*2\r\n$1\r\nc\r\n$1\r\n3\r\n*2\r\n$1\r\nb\r\n$1\r\n2\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n";
 
-        var result = Execute(resp, ResultProcessor.NullableSortedSetEntryArray);
+        var result = Execute(resp, SortedSets.MoveHandler.Array);
 
         Assert.Equal("c,b,a", Join(System.Array.ConvertAll(result!, static x => x.Element)));
     }
 
     [Fact]
     public void NullArray_Resp2_IsNull()
-        => Assert.Null(Execute("*-1\r\n", ResultProcessor.NullableSortedSetEntryArray));
+        => Assert.Null(Execute("*-1\r\n", SortedSets.MoveHandler.Array));
 
     [Fact]
     public void Null_Resp3_IsNull()
-        => Assert.Null(Execute("_\r\n", ResultProcessor.NullableSortedSetEntryArray, protocol: RedisProtocol.Resp3));
+        => Assert.Null(Execute("_\r\n", SortedSets.MoveHandler.Array));
 
     [Fact]
     public void EmptyArray_IsEmptyNotNull()
     {
         // the server never sends this (nothing moved is the null reply), but it must not be folded into null
-        var result = Execute("*0\r\n", ResultProcessor.NullableSortedSetEntryArray);
+        var result = Execute("*0\r\n", SortedSets.MoveHandler.Array);
 
         Assert.NotNull(result);
         Assert.Empty(result);
@@ -100,5 +101,5 @@ public class SortedSetMove(ITestOutputHelper log) : ResultProcessorUnitTest(log)
     [InlineData("*1\r\n*3\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nx\r\n")] // a "pair" of three
     [InlineData("*1\r\n*1\r\n$1\r\na\r\n")] // a "pair" of one
     [InlineData("*1\r\n*2\r\n$1\r\na\r\n*0\r\n")] // score is not a scalar
-    public void Malformed_Failure(string resp) => ExecuteUnexpected(resp, ResultProcessor.NullableSortedSetEntryArray);
+    public void Malformed_Failure(string resp) => ExecuteUnexpected(resp, SortedSets.MoveHandler.Array);
 }

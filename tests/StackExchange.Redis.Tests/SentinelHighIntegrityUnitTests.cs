@@ -35,14 +35,12 @@ public class SentinelHighIntegrityUnitTests(ITestOutputHelper log)
         Assert.Equal("value", (string?)await db.StringGetAsync(key));
 
         // ...with high integrity still on for the primary
-        var primary = conn.GetServerSnapshot().ToArray().Single(s => s.EndPoint.Equals(Primary));
-        Assert.True(primary.GetBridge(ConnectionType.Interactive, create: false)?.IsHighIntegrity);
+        Assert.True(conn.Connections.IsHighIntegrityForTest(Primary));
 
         // ...and off for the sentinel connection, which cannot send ECHO
         var sentinelConn = conn.sentinelConnection;
         Assert.NotNull(sentinelConn);
-        var sentinelServer = sentinelConn.GetServerSnapshot().ToArray().Single(s => s.EndPoint.Equals(SentinelEndPoint));
-        Assert.False(sentinelServer.GetBridge(ConnectionType.Interactive, create: false)?.IsHighIntegrity);
+        Assert.False(sentinelConn.Connections.IsHighIntegrityForTest(SentinelEndPoint));
     }
 
     [Fact]

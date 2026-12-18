@@ -4,13 +4,13 @@ Guidance for AI coding agents working in this repository. Claude Code reads this
 
 ## What this is
 
-StackExchange.Redis — a high-performance .NET client for RESP servers (Redis, Valkey, Garnet, Azure Managed Redis, AWS ElastiCache, etc.). This is the **v3** line (`VersionPrefix` 3.0, current branch work on `marc/agents`), whose defining change is that the low-level IO core has been extracted into a separate **RESPite** library that StackExchange.Redis now sits on top of.
+StackExchange.Redis — a high-performance .NET client for RESP servers (Redis, Valkey, Garnet, Azure Managed Redis, AWS ElastiCache, etc.). This is the **v4** line, developed on `main`; `v3` and `v2` are maintenance branches (see [CONTRIBUTING.md](CONTRIBUTING.md#branches)). Since v3, the low-level IO core has been extracted into a separate **RESPite** library that StackExchange.Redis sits on top of.
 
 ## Solution layout
 
 - `src/StackExchange.Redis/` — the client library (the NuGet package). Public surface: `ConnectionMultiplexer`, `IDatabase`/`IDatabaseAsync`, `IServer`, `ISubscriber`, `ITransaction`/`IBatch`, `ConfigurationOptions`, `RedisValue`/`RedisKey`/`RedisResult`.
 - `src/RESPite/` — standalone low-level RESP protocol library (separate package, `Marc Gravell` copyright). Owns wire-level parsing/writing: `RespReader`, `RespFrameScanner`, `RespPrefix`, buffer pooling (`CycleBuffer`, `MemoryTrackedPool`). StackExchange.Redis depends on it via `ProjectReference`. RESPite has no dependency on StackExchange.Redis.
-- `eng/StackExchange.Redis.Build/` — a Roslyn analyzer/source-generator project that every other project references `OutputItemType="Analyzer"`. It generates code (e.g. `AsciiHashGenerator`) and enforces project-specific rules. Not shipped.
+- `eng/StackExchange.Redis.Build/` — a Roslyn analyzer/source-generator project that every other project references `OutputItemType="Analyzer"`. It generates code (e.g. `AsciiHashGenerator`, `RespFragmentGenerator`) and enforces project-specific rules. It ships inside the StackExchange.Redis package as an analyzer, alongside `eng/StackExchange.Redis.CodeFixes`, because consumers' own `[Resp]` declarations and interpolated commands rely on it.
 - `tests/` — `StackExchange.Redis.Tests` (xUnit v3, the main integration suite), `RESPite.Tests`, `*.Benchmarks` (BenchmarkDotNet), and `RedisConfigs` (server configs + docker compose, see Testing).
 - `toys/` — runnable samples and an in-process RESP server (`StackExchange.Redis.Server`, used by tests as a managed fake server), Kestrel-hosted server, console tools.
 - `docs/` — published documentation site source (markdown). `docs/ReleaseNotes.md` is the changelog (frozen at 3.0 — from v3 onward release notes live in GitHub Releases).
@@ -29,8 +29,8 @@ pwsh ./build.ps1 -StartServers
 # Start the Redis test servers in the background (preferred; see "Testing topology")
 docker compose --file tests/RedisConfigs/docker-compose.yml up -d --wait
 
-# Run the main test suite against one target framework (fastest inner loop)
-dotnet test --project tests/StackExchange.Redis.Tests/StackExchange.Redis.Tests.csproj -c Release -f net10.0
+# Run the main test suite against one target framework (fastest inner loop; Debug locally, see below)
+dotnet test --project tests/StackExchange.Redis.Tests/StackExchange.Redis.Tests.csproj -c Debug -f net10.0
 
 # Run a single test class / method (xUnit v3 on Microsoft.Testing.Platform; names are fully qualified, '*' allowed at either end)
 dotnet test --project tests/StackExchange.Redis.Tests/StackExchange.Redis.Tests.csproj -f net10.0 --filter-class StackExchange.Redis.Tests.ClassName
@@ -43,10 +43,11 @@ dotnet test --solution StackExchange.Redis.slnx -c Release --no-build
 dotnet pack src/StackExchange.Redis/StackExchange.Redis.csproj --no-build -c Release /p:Packing=true
 ```
 
-- SDK is pinned (`global.json`, `allowPrerelease: false`); CI installs the 6/8/10 runtimes. `LangVersion` is 14.
+- **Test locally in Debug.** CI builds and tests Release, so DEBUG-only checks never run there: `Debug.Assert`s, the buffer leak-tracking finalizers in RESPite, and instrumentation that some tests read (e.g. `RespRequest.HashComputations`, which pins "a request is hashed once"; those tests skip in Release). Use Release for benchmarks and when reproducing a CI failure.
+- SDK is pinned to .NET 11 (`global.json`: `11.0.100`, `rollForward: latestFeature`, `allowPrerelease: false`); CI installs the 11 SDK plus the 6/8/10 runtimes the tests run on. There is no `net11.0` target in the package yet (`IncludePreviewTargets` opts in for local discovery only). `LangVersion` is 14.
 - `TreatWarningsAsErrors=true` everywhere and `Features=strict` — warnings fail the build. Analyzers (StyleCop + the custom `eng` analyzer + PublicApiAnalyzers) run as part of the build.
 - Analyzers run on **one TFM per project** — the newest it builds (see `Directory.Build.targets`), because they cost ~40% of a clean build otherwise and every rule is TFM-agnostic. Source generators still run on every TFM. If you touch code inside a down-level `#if`, build it with `/p:RunAnalyzers=true` to get the full per-TFM sweep. StyleCop applies to `src/` only, not `tests/` or `toys/`.
-- Library multi-targets `net461;netstandard2.0;net472;net6.0;net8.0;net10.0`. Conditional compile symbols: `VECTOR_SAFE` (all but net461), `UNIX_SOCKET` (net6.0+). The test project targets `net481;net8.0;net10.0`; `BUILD_CURRENT` is defined on the newest TFM (disables some parallelism for brittle tests).
+- Library multi-targets `net461;netstandard2.0;net472;net8.0;net10.0`. Conditional compile symbols: `VECTOR_SAFE` (all but net461), `UNIX_SOCKET` (net8.0+). The test project targets `net481;net8.0;net10.0`; `BUILD_CURRENT` is defined on the newest TFM (disables some parallelism for brittle tests).
 
 ## Public API tracking (important — easy to trip over)
 
@@ -68,18 +69,28 @@ Prefer additive, non-breaking patterns instead:
 
 ## Experimental APIs
 
-Newer features (especially pre-release server APIs) are typically gated behind `[Experimental(...)]` diagnostic IDs defined in `src/RESPite/Shared/Experiments.cs` (`SER001`–`SER006`, e.g. `Respite = "SER004"`, version-gated server features `Server_8_4/8_6/8_8`). These IDs are in the root `NoWarn` list so consuming them internally doesn't error; docs live under `docs/exp/`.
+Some APIs are gated behind `[Experimental(...)]` diagnostic IDs defined in `src/RESPite/Shared/Experiments.cs`. The live ones are `SER004` (`Respite`), `SER005` (`UnitTesting`), `SER009` (`Transport`), `SER101` (`HandWrittenRespFragment`) and `SER102` (`BorrowedValues`). The rest have been retired, and the root `Directory.Build.props` records which. Each ID has a page under `docs/exp/`. Most live IDs are in the root `NoWarn` list, so consuming them internally doesn't error.
 
 ## Architecture (the big picture)
 
-Request flow, roughly outer → inner:
+Request flow, roughly outer → inner. `design/command-flow.md` is the detailed map: it lists every executor and where each v3 type's responsibilities went.
 
-1. **`ConnectionMultiplexer`** (split across many `ConnectionMultiplexer.*.cs` partials) is the root object — one per logical Redis deployment, meant to be shared/long-lived. It owns endpoints, configuration, pub/sub, sentinel logic, and server selection.
-2. **`IDatabase` / `RedisDatabase`** (`RedisDatabase.cs`, ~6k lines) is the command surface. Each command builds a **`Message`** and hands it to the multiplexer with a **`ResultProcessor<T>`** that knows how to parse the reply into the typed result. `Message.cs` and `ResultProcessor.cs` are the two hubs to understand command implementation — to add/modify a command, you create the message + pick/extend a result processor.
-3. **`ServerEndPoint`** represents one physical server; **`PhysicalBridge`** manages the queue/backlog and connection lifecycle for a server; **`PhysicalConnection`** is the actual socket + read/write loop. This is where pipelining and the backlog policy live (see `docs/PipelinesMultiplexers.md`).
-4. **RESPite** does the byte-level RESP framing beneath `PhysicalConnection` — scanning frames off the buffer (`RespFrameScanner`), reading values (`RespReader`, a `ref struct` with many `.cs` partials), and pooled buffers.
+1. **`ConnectionMultiplexer`** (split across many `ConnectionMultiplexer.*.cs` partials) is the root object. There is one per logical Redis deployment, and it is meant to be shared and long-lived. It owns configuration, endpoints and topology, pub/sub, and sentinel logic.
+2. **Command groups** are the command surface. They are `readonly struct`s (`RedisStrings`, `RedisHashes`, …, under `Groups/`), reached through C# 14 extension properties:
+   - `RespDatabaseExtensions` serves keyspace targets: `RespDatabaseContext`, batches, transactions, and `IDatabase`.
+   - `RespServerExtensions` serves server targets: `RespServerContext` and `IServer`.
 
-Cross-cutting: `CommandMap` (command renaming/disabling per server type), `ServerType`/cluster slot routing (`ClusterConfiguration`, `ServerSelectionStrategy`), `CommandFlags` (sync/async, fire-and-forget, replica preference), keyspace isolation (`KeyspaceIsolation/`), profiling (`Profiling/`), and maintenance events (`Maintenance/`). RESP3 push/attribute support is reflected in both the reader and result processors.
+   Each command is an extension method in `Groups/*.Methods.cs`. It renders the request at the call site, as an interpolated string over the group's **`RespContext`** (`$"{RedisCommand.GET}{key}"`). For variable argument lists it uses `Compose(...)` and then `Render`. It sends the result with an **`IRespHandler<T>`** that parses the reply; `RespHandlers` holds the shared ones. Reply types that belong to one group live in `Groups/*.Types.cs`.
+3. **`IDatabase` / `IDatabaseAsync` / `IServer`** remain as the shipped surface. They are thin shims over the groups (`Database/RedisDatabase.*.cs`, `RedisServer.cs`): a synchronous method is `Wait(Blocking.Group.FooAsync(...))`, and a `Task` one is `.AsTask(asyncState, flags)`. A new command gets a group method first; whether it also gets an `IDatabase` member is a separate decision.
+4. **Executors** take the rendered `RespRequestFrame` (`Contexts/`). They are a composition, not a fixed chain:
+   - `RespMultiplexerExecutor` routes, by slot and role.
+   - `RespEndpointExecutor` owns one endpoint's connection, with its backlog, write slot and reconnects.
+   - The transaction, batch, retry and database executors wrap parts of that.
+
+   `RespPayloadOperation<T>` is one command in flight and also its awaitable. `RespClientConnection` (over RESPite's `RespConnection`) is the pending queue and write lock. The client-side cache (`Caching/`) is probed before a frame is sent.
+5. **RESPite** owns the wire. It scans reply frames off the buffer (`RespFrameScanner`, `RespScanState`), reads values (`RespReader`, a `ref struct` with many `.cs` partials), and supplies transports and pooled buffers.
+
+Cross-cutting: `CommandMap` (command renaming/disabling per server type), `ServerType`/cluster slot routing (`ClusterConfiguration`, `ServerSelectionStrategy`, `RespTopology`), `CommandFlags` (sync/async, fire-and-forget, replica preference), keyspace isolation (`KeyspaceIsolation/`), profiling (`Profiling/`), and maintenance events (`Maintenance/`). RESP3 push/attribute support is reflected in both the reader and the reply handlers.
 
 Partial-class file naming is heavily used: `Foo.cs` + `Foo.Bar.cs` are one type (the csproj wires `DependentUpon`). When editing a type, check for sibling `Foo.*.cs` files.
 
@@ -117,7 +128,7 @@ Absent or not opted in, tests **skip**; configured, opted in, and broken, they *
 
 Repo-specific [Agent Skills](https://agentskills.io/home) (the portable `SKILL.md` open standard) live under `.claude/skills/`:
 
-- `implement-resp-command` — add a new RESP command to StackExchange.Redis end-to-end (enum, interfaces, `RedisDatabase`, `ResultProcessor`, public-API tracking, and the ResultProcessor + RoundTrip unit tests).
+- `implement-resp-command` — add a new RESP command to StackExchange.Redis end-to-end (the `RedisCommand` enum with its routing and retry tables, a command-group method and its reply handler, public-API tracking, and the reply-handler + round-trip unit tests). New commands go on the command groups, not on `IDatabase`/`IServer`, unless that is explicitly asked for.
 - `create-implementation-plan-for-redis-api-change` — write the reviewable implementation plan for a Redis API change from a shared client HLD before any code is written (public API, files, ordered steps, test plan, gating version). Read-only: it produces one markdown file and defers to `implement-resp-command` for the conventions.
 - `summarize-database` — profile a live (often production) RESP database by sampling: discover key patterns, where data lives by count and size, and what the values are. Read-only.
 - `audit-command-coverage` — re-diff the upstream Redis command specs against the `RedisCommand` enum and the coverage ledger (`docs/CommandCoverage.md`); reports commands the server gained that have no recorded decision, plus resolved/stale ledger rows, and updates the ledger. Edits only the ledger.

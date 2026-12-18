@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -816,7 +816,7 @@ public class SentinelPrimaryDemotionUnitTests(ITestOutputHelper log)
         var server = conn.TryResolveServerEndPoint(PrimaryA)!;
         RemoveAndDisconnect(data, PrimaryA);
         await UntilAsync(() => !server.IsConnected, "server did not disconnect");
-        Assert.False(await server.CheckInfoReplicationAsync());
+        Assert.False(conn.ConnectionsIfCreated?.TryRefreshRole(PrimaryA) == true); // v4 re-reads the role with ROLE, not INFO
     }
 
     [Fact]
@@ -910,7 +910,8 @@ public class SentinelPrimaryDemotionUnitTests(ITestOutputHelper log)
     // the dedicated subscription connection is opened on demand, so it may not exist at all
     private static int ConnectionsTo(ConnectionMultiplexer conn, EndPoint endpoint)
         => conn.TryResolveServerEndPoint(endpoint) is { } server
-            ? (server.IsConnected ? 1 : 0) + (!server.SharesSubscriptionConnection() && server.IsSubscriberConnected ? 1 : 0)
+            // IsSubscriberConnected says subscriptions are available, not that their (lazily dialled) socket is open
+            ? (server.IsConnected ? 1 : 0) + (!server.SharesSubscriptionConnection() && conn.Connections.IsSubscriptionConnected(endpoint) ? 1 : 0)
             : 0;
 
     private static async Task AwaitSignalAsync(Task signal)

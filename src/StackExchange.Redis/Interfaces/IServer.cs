@@ -13,7 +13,7 @@ namespace StackExchange.Redis
     /// <summary>
     /// Provides configuration controls of a redis server.
     /// </summary>
-    public partial interface IServer : IRedis
+    public partial interface IServer : IRedis, IRespServerTarget
     {
         /// <summary>
         /// Gets the cluster configuration associated with this server, if known.
@@ -276,6 +276,7 @@ namespace StackExchange.Redis
         Task<RedisResult> ExecuteAsync(string command, params object[] args);
 
 #pragma warning disable RS0026, RS0027 // multiple overloads
+
         /// <summary>
         /// Execute an arbitrary command against the server; this is primarily intended for
         /// executing modules, but may also be used to provide access to new features that lack
@@ -407,11 +408,9 @@ namespace StackExchange.Redis
         /// </para>
         /// <para><seealso href="https://redis.io/commands/bless-scan"/></para>
         /// </remarks>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
         IEnumerable<RedisKey> BlessedKeys(BlessFlags bless, int database = -1, int pageSize = RedisBase.CursorUtils.DefaultLibraryPageSize, long cursor = RedisBase.CursorUtils.Origin, int pageOffset = 0, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="BlessedKeys(BlessFlags, int, int, long, int, CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
         IAsyncEnumerable<RedisKey> BlessedKeysAsync(BlessFlags bless, int database = -1, int pageSize = RedisBase.CursorUtils.DefaultLibraryPageSize, long cursor = RedisBase.CursorUtils.Origin, int pageOffset = 0, CommandFlags flags = CommandFlags.None);
 
         /// <summary>

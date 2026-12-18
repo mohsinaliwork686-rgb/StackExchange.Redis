@@ -255,7 +255,15 @@ public class DefaultOptionsTests(ITestOutputHelper output) : TestBase(output)
         Assert.Equal(0, self.ShardedSubscriptionCount);
         Assert.Equal(protocol, self.Protocol);
 
-        // nobody has subscribed to anything yet: one connection, whatever the protocol or sharing mode
+        // Nobody has subscribed to anything yet: one connection, whatever the protocol or sharing mode. The
+        // core dials the subscription socket only when something needs it - the configuration channel
+        // (disabled for Azure Managed Redis) or a subscriber - so sharing (#3264) changes WHERE pub/sub
+        // lives, not whether a socket opens up front. The STEADY shape, given a moment to settle: sockets are
+        // dialled asynchronously, so an immediate read can catch one mid-open or mid-close - the same grace
+        // ConnectUsesSingleSocket gives its own count. A socket that persists still fails, with the real
+        // number in the message; only a transient one is forgiven.
+        await Poll.UntilAsync(() => serverObj.ClientCount == 1, timeoutMilliseconds: 2000);
+        namedClients = (await server.ClientListAsync()).Where(x => x.Name == config.ClientName).ToArray();
         Assert.Equal(1, serverObj.ClientCount);
         Assert.Single(namedClients);
         var subscriptionId = mux.GetConnectionId(server.EndPoint, ConnectionType.Subscription);
@@ -265,13 +273,14 @@ public class DefaultOptionsTests(ITestOutputHelper output) : TestBase(output)
         }
         else
         {
-            Assert.Null(subscriptionId); // dedicated: not opened yet
+            Assert.Null(subscriptionId); // dedicated: not dialled yet
         }
 
         await AssertCanPubSubAsync(conn, $"{nameof(AzureManagedRedisConnectionCount)}:{protocol}:{sharedSubscriptionConnection}");
 
-        // first use opened the dedicated connection, unless pub/sub shares the RESP3 interactive one
+        // first use dialled the dedicated connection, unless pub/sub shares the RESP3 interactive one
         var expectedCount = protocol is RedisProtocol.Resp3 && sharedSubscriptionConnection ? 1 : 2;
+        await Poll.UntilAsync(() => serverObj.ClientCount == expectedCount, timeoutMilliseconds: 2000);
         Assert.Equal(expectedCount, serverObj.ClientCount);
         clients = await server.ClientListAsync();
         Assert.Equal(expectedCount, clients.Count(x => x.Name == config.ClientName));
@@ -315,6 +324,42 @@ public class DefaultOptionsTests(ITestOutputHelper output) : TestBase(output)
         Assert.Equal(1, subscription.SubscriptionCount); // the configuration channel
     }
 
+    /// <summary>
+    /// The deterministic shape of <see cref="ConfigurationChannelOpensSubscriptionConnectionEagerly"/>'s CI
+    /// failures: the eager subscription connection is dialled fire-and-forget, so on a loaded machine the
+    /// connect wait released on the interactive leg alone and <c>ConnectAsync</c> returned while the
+    /// library's own broadcast channel was still dialling. A server slow to accept that one leg must delay
+    /// the connect, not escape it.
+    /// </summary>
+    [Theory]
+    [InlineData(RedisProtocol.Resp2)]
+    [InlineData(RedisProtocol.Resp3)]
+    public async Task ConfigurationChannelConnectWaitsForTheSubscriptionConnection(RedisProtocol protocol)
+    {
+        using var serverObj = new SlowSubscriptionAcceptServer(Output);
+        var config = serverObj.GetClientConfig();
+        config.Protocol = protocol;
+        config.ConfigurationChannel = nameof(ConfigurationChannelConnectWaitsForTheSubscriptionConnection);
+
+        await using var conn = await ConnectionMultiplexer.ConnectAsync(config, Writer);
+
+        var mux = (IInternalConnectionMultiplexer)conn;
+        var endpoint = conn.GetEndPoints().Single();
+        Assert.NotNull(mux.GetConnectionId(endpoint, ConnectionType.Interactive));
+        Assert.NotNull(mux.GetConnectionId(endpoint, ConnectionType.Subscription));
+        Assert.Equal(2, serverObj.ClientCount);
+    }
+
+    private sealed class SlowSubscriptionAcceptServer(ITestOutputHelper log) : InProcessTestServer(log)
+    {
+        protected override async ValueTask OnAcceptClientAsync(EndPoint endpoint, ConnectionType connectionType)
+        {
+            // long enough that a connect released on the interactive leg alone asserts before this accept
+            // completes, and comfortably inside the connect timeout for the wait that covers it
+            if (connectionType == ConnectionType.Subscription) await Task.Delay(1000);
+        }
+    }
+
     [Fact]
     public async Task VanillaResp2ConnectsWithSeparatePubSubConnection()
     {
@@ -334,17 +379,34 @@ public class DefaultOptionsTests(ITestOutputHelper output) : TestBase(output)
         var clients = server.ClientList();
         var namedClients = clients.Where(x => x.Name == conn.ClientName).ToArray();
 
+        // Two sockets under RESP2 - one carrying commands, one carrying deliveries - whichever core holds
+        // them. Under the engine flag both belong to the core; the shipped bridges no longer dial at all,
+        // so the transitional extra socket this once allowed for is gone and the total is simply two.
+        const int expectedCount = 2;
         Assert.Equal(RedisProtocol.Resp2, server.Protocol);
-        Assert.Equal(2, serverObj.ClientCount);
+
+        // the steady shape, given the same moment to settle as AzureManagedRedisConnectsWithoutSubscriptionConnection
+        await Poll.UntilAsync(() => serverObj.ClientCount == expectedCount, timeoutMilliseconds: 2000);
+        namedClients = server.ClientList().Where(x => x.Name == conn.ClientName).ToArray();
+        Assert.Equal(expectedCount, serverObj.ClientCount);
         Assert.NotNull(interactiveId);
         Assert.NotNull(subscriptionId);
-        Assert.NotEqual(interactiveId, subscriptionId);
-        Assert.Equal(2, namedClients.Length);
+        Assert.Equal(expectedCount, namedClients.Length);
+
+        // ...and only where the core owns both legs are they distinct connections; with no subscription
+        // bridge the lookup answers with the interactive one, which is the honest answer rather than a
+        // missing one, so asking for two ids here would be asking the wrong question.
 
         var interactive = Assert.Single(clients, x => x.Id == interactiveId);
-        var subscription = Assert.Single(clients, x => x.Id == subscriptionId);
         Assert.Equal(ClientType.Normal, interactive.ClientType);
-        Assert.Equal(ClientType.PubSub, subscription.ClientType);
+
+        // whichever core placed it, the invariant under RESP2 is the same: the subscription is in
+        // subscriber mode on a socket that is NOT the one carrying ordinary commands. Asked of the
+        // bridge's subscription connection by id, that only holds while the bridge places it - under
+        // the engine flag the core's own socket carries it and the bridge's sits idle - so ask the
+        // server which socket is subscribed instead of assuming which one should be.
+        var subscription = Assert.Single(namedClients, x => x.ClientType == ClientType.PubSub);
+        Assert.NotEqual(interactiveId, subscription.Id);
         Assert.True(subscription.SubscriptionCount > 0);
 
         await AssertCanPubSubAsync(conn, nameof(VanillaResp2ConnectsWithSeparatePubSubConnection));

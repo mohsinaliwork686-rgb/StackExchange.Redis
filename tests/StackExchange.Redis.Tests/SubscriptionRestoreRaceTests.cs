@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
@@ -36,9 +36,8 @@ public class SubscriptionRestoreRaceTests(ITestOutputHelper output)
 
             // while the first subscribe is unacknowledged, a second restore must back off
             var second = subscription.EnsureSubscribedToServerAsync(subscriber, channel, CommandFlags.None, true, secondServer);
-            var ping = Message.Create(-1, CommandFlags.None, RedisCommand.PING);
-            ping.SetForSubscriptionBridge();
-            await connection.ExecuteAsyncImpl(ping, ResultProcessor.ResponseTimer, null, secondServer).WithTimeout(5000);
+            // a barrier on the second server's subscription socket: a SUBSCRIBE sent there would arrive first
+            await new RespServerContext(connection.Connections.SubscriptionContext(server.SecondEndPoint)).PingAsync().AsTask().WithTimeout(5000);
             Assert.Equal(0, Volatile.Read(ref server.SecondSubscribeCount));
 
             server.Release.Set();
@@ -116,8 +115,7 @@ public class SubscriptionRestoreRaceTests(ITestOutputHelper output)
 
         // simulate an overlapping restore whose ack arrives late: a subscribe pinned to the second
         // server, bypassing the claim; the ack must be rejected and the registration removed
-        var stray = subscription.GetSubscriptionMessage(channel, ConnectionMultiplexer.SubscriptionAction.Subscribe, CommandFlags.None, true);
-        await connection.ExecuteAsyncImpl(stray, subscription.Processor, null, secondServer).WithTimeout(5000);
+        await subscription.SendAsync(subscriber, channel, ConnectionMultiplexer.SubscriptionAction.Subscribe, CommandFlags.None, secondServer).WithTimeout(5000);
 
         await server.SecondUnsubscribe.Task.WithTimeout(5000);
         Assert.Same(firstServer, subscription.GetAnyCurrentServer());

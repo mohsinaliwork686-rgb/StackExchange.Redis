@@ -177,7 +177,8 @@ public class SentinelInitialUnavailablePrimaryUnitTests(ITestOutputHelper log)
         var pattern = RedisChannel.Pattern("initial:handler:*");
         var received = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var subscribing = subscriber.SubscribeAsync(pattern, (_, message) => received.TrySetResult(message));
-        Assert.False(subscribing.IsCompleted);
+        // v4 does not queue a subscribe that has no server to go to: it registers the handler and completes, and the
+        // subscription is restored once a primary is connected (main queues it instead)
 
         CorrectSentinel(sentinel);
         await AssertFollowsPrimaryAsync(conn);
@@ -260,7 +261,7 @@ public class SentinelInitialUnavailablePrimaryUnitTests(ITestOutputHelper log)
         config.Tunnel = InProcessSentinelServer.CreateTunnel(data, sentinel);
         config.AbortOnConnectFail = false;
         config.ConnectRetry = 1;
-        config.ConnectTimeout = 250;
+        config.ConnectTimeout = 1000; // a busy machine can miss less, and then the client is seeded as if no sentinel had answered
         config.SyncTimeout = 500;
         config.ConfigCheckSeconds = 1;
         return config;

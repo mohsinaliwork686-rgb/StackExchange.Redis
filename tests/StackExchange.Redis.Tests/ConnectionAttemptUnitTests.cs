@@ -25,13 +25,20 @@ public class ConnectionAttemptUnitTests(ITestOutputHelper output)
 
         await using var conn = await ConnectionMultiplexer.ConnectAsync(options);
 
-        // the dedicated subscription connection is opened on first use (this config has no configuration channel
+        // the dedicated subscription connection is dialled on first use (this config has no configuration channel
         // to subscribe to at startup), so give it a reason to exist: that attempt should be reported like any other
         await WaitForAsync(() => attempts.Count(a => a.IsSuccess) >= 1);
         Assert.DoesNotContain(attempts, a => a.ConnectionType == ConnectionType.Subscription);
         await conn.GetSubscriber().SubscribeAsync(RedisChannel.Literal(nameof(SuccessfulAttemptsAreReported)), (_, _) => { });
 
-        await WaitForAsync(() => attempts.Count(a => a.IsSuccess) >= 2);
+        try
+        {
+            await WaitForAsync(() => attempts.Count(a => a.IsSuccess) >= 2);
+        }
+        finally
+        {
+            foreach (var a in attempts) output.WriteLine($"{a.ConnectionType}: {a.IsSuccess} {a.Stage} {a.FailureType} {a.Exception?.Message}");
+        }
         var interactive = Assert.Single(attempts, a => a.ConnectionType == ConnectionType.Interactive);
         var subscription = Assert.Single(attempts, a => a.ConnectionType == ConnectionType.Subscription);
         foreach (var attempt in new[] { interactive, subscription })
@@ -184,12 +191,21 @@ public class ConnectionAttemptUnitTests(ITestOutputHelper output)
                 EndPoints = { endpoint },
                 Ssl = true,
                 AbortOnConnectFail = false,
-                ConnectTimeout = 1000,
+                ConnectTimeout = 3000, // a wide window for the retire below to land inside an attempt
             };
             var attempts = Observe(options);
 
             await using var conn = await ConnectionMultiplexer.ConnectAsync(options);
-            conn.GetServerSnapshot()[0].ResetNonConnected();
+
+            // v4 has no ResetNonConnected (v3's initial-connect retry path); the library gives up on an attempt in
+            // flight when the endpoint's executor is disposed, which retiring the endpoint does - so retire it while
+            // one IS in flight: the initial attempt has timed out by now, and the retry may not have started yet
+            // - and one that has only just started: the last one can still be tidying up after its own timeout, and
+            // retiring the endpoint then abandons nothing
+            var executor = conn.Connections.InteractiveEndpoint(endpoint);
+            await WaitForAsync(() => !executor.IsDialling);
+            await WaitForAsync(() => executor.IsDialling, 20000);
+            await conn.Connections.RetireEndpointAsync(endpoint);
 
             await WaitForAsync(() => attempts.Any(a => a.FailureType == ConnectionFailureType.ConnectionDisposed));
             var abandoned = attempts.First(a => a.FailureType == ConnectionFailureType.ConnectionDisposed);
@@ -214,13 +230,51 @@ public class ConnectionAttemptUnitTests(ITestOutputHelper output)
         var attempts = Observe(options);
 
         await using var conn = await ConnectionMultiplexer.ConnectAsync(options);
-        Assert.False(conn.IsConnected);
+
+        // the server wants a password, so the refusal leaves the connection unusable and it is not kept (see
+        // AWrongPasswordFailsTheConnectWhenTheServerRequiresOne); what this asserts is how the attempt is reported
 
         var attempt = await FirstAttemptAsync(attempts);
         output.WriteLine($"wrong password: {attempt.Stage}, {attempt.FailureType}: {attempt.Exception?.Message}");
         Assert.False(attempt.IsSuccess);
         Assert.Equal(ConnectionAttemptStage.Handshake, attempt.Stage);
         Assert.Equal(ConnectionFailureType.AuthenticationFailure, attempt.FailureType);
+    }
+
+    [Fact]
+    public async Task AWrongPasswordFailsTheConnectWhenTheServerRequiresOne()
+    {
+        // v3 parity: everything after the refused AUTH would be answered NOAUTH, so the connection is unusable and
+        // AbortOnConnectFail fails the connect, with the refusal as the reason
+        using var server = new InProcessTestServer(output) { Password = "right" };
+        var options = server.GetClientConfig(withPubSub: false);
+        options.Password = "wrong";
+        options.AbortOnConnectFail = true;
+        options.ConnectTimeout = 10_000;
+
+        // ...and promptly: refused credentials will be refused again, so nothing is gained by waiting out the timeout
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        var ex = await Assert.ThrowsAsync<RedisConnectionException>(() => ConnectionMultiplexer.ConnectAsync(options));
+        timer.Stop();
+        output.WriteLine($"{timer.ElapsedMilliseconds}ms: {ex}");
+        Assert.Equal(ConnectionFailureType.AuthenticationFailure, ex.FailureType);
+        Assert.True(timer.ElapsedMilliseconds < 5_000, $"took {timer.ElapsedMilliseconds}ms; the connect waited for its timeout");
+    }
+
+    [Fact]
+    public async Task ARefusedAuthStillConnectsWhenTheServerNeedsNone()
+    {
+        // ...and the case that must not change: a server with no password refuses the AUTH but serves the
+        // connection anyway, so the connect succeeds with the refusal recorded (ConfigTests.MutableOptions)
+        using var server = new InProcessTestServer(output);
+        var options = server.GetClientConfig(withPubSub: false);
+        options.Password = "unneeded";
+        options.AbortOnConnectFail = true;
+        options.ConnectTimeout = 2000;
+
+        await using var conn = await ConnectionMultiplexer.ConnectAsync(options);
+        Assert.True(conn.IsConnected);
+        await conn.GetDatabase().PingAsync();
     }
 
 #if !NETFRAMEWORK // the in-process server only does TLS on .NET
@@ -304,7 +358,7 @@ public class ConnectionAttemptUnitTests(ITestOutputHelper output)
         var attempts = Observe(options);
 
         await using var conn = await ConnectionMultiplexer.ConnectAsync(options);
-        Assert.False(conn.IsConnected);
+        // IsConnected is not asserted: see WrongPasswordIsAnAuthenticationFailureDuringTheHandshake
 
         var attempt = await FirstAttemptAsync(attempts);
         Assert.False(attempt.IsSuccess);

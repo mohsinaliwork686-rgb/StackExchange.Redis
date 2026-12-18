@@ -1,6 +1,4 @@
 ﻿using System;
-using System.Collections.Generic;
-using System.Runtime.ExceptionServices;
 using System.Threading.Tasks;
 
 namespace StackExchange.Redis;
@@ -58,87 +56,7 @@ public partial class ConnectionMultiplexer
         }
         CommandMap.AssertAvailable(RedisCommand.AUTH);
 
-        int recycled = 0;
-        List<PendingAuth>? pending = null;
-        foreach (var server in _serverSnapshot)
-        {
-            // note the two legs deliberately don't gate on each other: an established subscription
-            // connection still deserves the refresh while the interactive one is mid-reconnect, and vice versa
-            if (server.IsConnected)
-            {
-                var interactiveAuth = CreateAuthMessage(user, password, flags, forSubscriptionBridge: false);
-                (pending ??= new()).Add(new(SendAuthAsync(interactiveAuth, server), server, ConnectionType.Interactive));
-            }
-
-            if (!server.SharesSubscriptionConnection()
-                && server.GetBridge(ConnectionType.Subscription, create: false) is { IsConnected: true } subscription)
-            {
-                // in-place AUTH on an actively-subscribed connection is only legal from RESP3; a RESP2
-                // connection that has no subscriptions is not yet in subscriber mode, so it still works there
-                if (subscription.Physical?.Protocol is >= RedisProtocol.Resp3 || subscription.SubscriptionCount == 0)
-                {
-                    var subscriptionAuth = CreateAuthMessage(user, password, flags, forSubscriptionBridge: true);
-                    (pending ??= new()).Add(new(SendAuthAsync(subscriptionAuth, server), server, ConnectionType.Subscription));
-                }
-                else if ((options & ReauthenticateOptions.AllowReconnect) != 0)
-                {
-                    // subscriber mode rejects AUTH: recycle instead - the reconnect handshake authenticates
-                    // with the current credentials and restores the subscriptions, with new work held in the
-                    // backlog meanwhile; this is the same deliberate drop the MOVING handoff uses, but reported
-                    // as ConnectionFailureType.Reauthentication so that it is not mistaken for maintenance
-                    if (subscription.RecycleConnection("reauthenticate", ConnectionFailureType.Reauthentication)) recycled++;
-                }
-            }
-        }
-
-        if (pending is null) return recycled;
-
-        // best effort: a connection that fails (or drops mid-flight) must not stop, or hide, the ones that worked;
-        // each failure is logged, and only if nothing at all succeeded does the caller get an exception
-        int succeeded = recycled;
-        Exception? firstFailure = null;
-        foreach (var auth in pending)
-        {
-            try
-            {
-                await auth.Task.ForAwait();
-                succeeded++;
-            }
-            catch (Exception ex)
-            {
-                firstFailure ??= ex;
-                Logger?.LogWarningReauthenticateFailed(ex, $"{Format.ToString(auth.Server.EndPoint)}/{auth.Type}");
-            }
-        }
-        if (succeeded == 0 && firstFailure is not null)
-        {
-            ExceptionDispatchInfo.Capture(firstFailure).Throw();
-        }
-        return succeeded;
-    }
-
-    // a named type rather than a tuple: the library must not reference System.ValueTuple (see SanityCheckTests)
-    private readonly struct PendingAuth(Task<bool> task, ServerEndPoint server, ConnectionType type)
-    {
-        public Task<bool> Task { get; } = task;
-        public ServerEndPoint Server { get; } = server;
-        public ConnectionType Type { get; } = type;
-    }
-
-    // async, so that anything ExecuteAsyncImpl throws synchronously is observed as that connection's failure
-    private async Task<bool> SendAuthAsync(Message message, ServerEndPoint server)
-        => await ExecuteAsyncImpl(message, ResultProcessor.DemandOK, state: null, server, defaultValue: false).ForAwait();
-
-    private static Message CreateAuthMessage(string? user, string password, CommandFlags flags, bool forSubscriptionBridge)
-    {
-        var msg = string.IsNullOrWhiteSpace(user)
-            ? Message.Create(-1, flags, RedisCommand.AUTH, password.AsRedisValue())
-            : Message.Create(-1, flags, RedisCommand.AUTH, user.AsRedisValue(), password.AsRedisValue());
-        msg.SetInternalCall();
-        if (forSubscriptionBridge)
-        {
-            msg.SetForSubscriptionBridge();
-        }
-        return msg;
+        // the core owns every connection now, so it walks them: see RespConnectionManager.ReauthenticateAsync
+        return await Connections.ReauthenticateAsync(user, password, options, flags).ForAwait();
     }
 }

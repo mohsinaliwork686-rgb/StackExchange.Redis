@@ -64,12 +64,6 @@ public class SharedConnectionFixture : IDisposable
             set => _inner.AllowConnect = value;
         }
 
-        public bool IgnoreConnect
-        {
-            get => _inner.IgnoreConnect;
-            set => _inner.IgnoreConnect = value;
-        }
-
         public ServerSelectionStrategy ServerSelectionStrategy => _inner.ServerSelectionStrategy;
 
         public ServerEndPoint GetServerEndPoint(EndPoint endpoint) => _inner.GetServerEndPoint(endpoint);
@@ -282,11 +276,8 @@ public class SharedConnectionFixture : IDisposable
             TestBase.Log(output, "Connection Counts: " + conn.GetCounters().ToString());
             foreach (var ep in conn.GetServerSnapshot())
             {
-                var interactive = ep.GetBridge(ConnectionType.Interactive);
-                TestBase.Log(output, $"  {Format.ToString(interactive)}: {interactive?.GetStatus()}");
-
-                var subscription = ep.GetBridge(ConnectionType.Subscription);
-                TestBase.Log(output, $"  {Format.ToString(subscription)}: {subscription?.GetStatus()}");
+                TestBase.Log(output, $"  {Format.ToString(ep.EndPoint)}/Interactive: {ep.GetBridgeStatus(ConnectionType.Interactive)}");
+                TestBase.Log(output, $"  {Format.ToString(ep.EndPoint)}/Subscription: {ep.GetBridgeStatus(ConnectionType.Subscription)}");
             }
         }
     }

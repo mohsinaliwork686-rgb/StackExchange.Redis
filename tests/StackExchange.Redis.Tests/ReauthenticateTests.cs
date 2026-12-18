@@ -539,8 +539,10 @@ public class ReauthenticateTests(ITestOutputHelper log)
 
             conn.AllowConnect = false; // keep the interactive connection down once it drops
             endpoint.SimulateConnectionFailure(SimulatedFailureType.AllInteractive);
+            // the core's socket state rather than IsSubscriberConnected, which in v4 means "available for
+            // pub/sub" and so is false whenever the interactive connection is down
             Assert.True(
-                await Poll.UntilAsync(() => !endpoint.IsConnected && endpoint.IsSubscriberConnected),
+                await Poll.UntilAsync(() => !endpoint.IsConnected && conn.Connections.IsSubscriptionConnected(endpoint.EndPoint)),
                 "expected the interactive connection down and the subscription connection up");
 
             var before = server.SubscriberAuthCommands;

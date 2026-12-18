@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Threading;
 using System.Threading.Tasks;
 using StackExchange.Redis.Server;
@@ -276,8 +276,7 @@ public class FailedUnsubscribeUnitTests(ITestOutputHelper log)
         var retired = new ConnectionMultiplexer.SingleNodeSubscription(CommandFlags.None);
         Assert.True(retired.TryAdoptEndpoint(nodeS));
         retired.MarkRetired();
-        var overtakingUnsub = retired.GetSubscriptionMessage(channel, ConnectionMultiplexer.SubscriptionAction.Unsubscribe, CommandFlags.None, internalCall: true);
-        await conn.ExecuteAsyncImpl(overtakingUnsub, retired.Processor, null, nodeS).WithTimeout(5000);
+        await retired.SendAsync(conn.DefaultSubscriber, channel, ConnectionMultiplexer.SubscriptionAction.Unsubscribe, CommandFlags.None, nodeS).WithTimeout(5000);
 
         // The UNSUBSCRIBE reply must have re-subscribed `active` on S so messages are not silently lost.
         Assert.True(await Poll.UntilAsync(() => active.IsConnectedTo(nodeS.EndPoint), timeoutMilliseconds: 5000));

@@ -30,9 +30,8 @@ public class SubscriptionRestorationTests(ITestOutputHelper output)
         {
             await server.FirstSubscribe.Task.WithTimeout(5000);
             var second = subscription.EnsureSubscribedToServerAsync(subscriber, channel, CommandFlags.None, true, secondServer);
-            var ping = Message.Create(-1, CommandFlags.None, RedisCommand.PING);
-            ping.SetForSubscriptionBridge();
-            await connection.ExecuteAsyncImpl(ping, ResultProcessor.ResponseTimer, null, secondServer).WithTimeout(5000);
+            // a barrier on the second server's subscription socket: a SUBSCRIBE sent there would arrive first
+            await new RespServerContext(connection.Connections.SubscriptionContext(server.SecondEndPoint)).PingAsync().AsTask().WithTimeout(5000);
             Assert.Equal(0, Volatile.Read(ref server.SecondSubscribeCount));
             server.Release.Set();
             await Task.WhenAll(first, second).WithTimeout(5000);
@@ -128,16 +127,17 @@ public class SubscriptionRestorationTests(ITestOutputHelper output)
         Assert.True(connection.TryGetSubscription(channel, out var record));
         var subscription = Assert.IsType<ConnectionMultiplexer.SingleNodeSubscription>(record);
         var endpoint = connection.GetServerEndPoint(server.DefaultEndPoint, ServerProvenance.Configured);
-        var previous = endpoint.GetBridge(ConnectionType.Subscription)!.Physical!;
-        endpoint.SimulateConnectionFailure(SimulatedFailureType.AllSubscription);
-        var deadline = DateTime.UtcNow.AddSeconds(5);
-        while (ReferenceEquals(endpoint.GetBridge(ConnectionType.Subscription)!.Physical, previous) || !subscription.IsConnectedAny())
+
+        // v4 has no subscription bridge to compare identities of; what matters is that the subscription is restored on
+        // the replacement connection, and delivers there
+        var dropped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        connection.ConnectionFailed += (_, e) =>
         {
-            if (DateTime.UtcNow > deadline) throw new TimeoutException("Subscription did not reconnect.");
-            await Task.Delay(20);
-        }
-        var current = endpoint.GetBridge(ConnectionType.Subscription)!.Physical!;
-        Assert.NotSame(previous, current);
+            if (e.ConnectionType == ConnectionType.Subscription) dropped.TrySetResult(true);
+        };
+        endpoint.SimulateConnectionFailure(SimulatedFailureType.AllSubscription);
+        await dropped.Task.WithTimeout(5000); // it really was dropped, however quickly it comes back
+        Assert.True(await Poll.UntilAsync(() => subscription.IsConnectedAny(), timeoutMilliseconds: 5000));
         await connection.GetDatabase().PublishAsync(channel, "after-reconnect");
         await delivered.Task.WithTimeout(5000);
     }
@@ -250,7 +250,9 @@ public class SubscriptionRestorationTests(ITestOutputHelper output)
     {
         using var server = new PausedSubscribeServer(output);
         var config = server.GetClientConfig();
-        config.SyncTimeout = 500;
+        // a sync wait far longer than the commands' own timeout: a caller that waited behind the subscribe would see
+        // its UNSUBSCRIBE time out, and throw, every time - not only when a slow runner tipped the race
+        config.SyncTimeout = 10_000;
         config.AsyncTimeout = 500;
         await using var connection = await ConnectionMultiplexer.ConnectAsync(config);
         var subscriber = connection.GetSubscriber();
@@ -264,9 +266,10 @@ public class SubscriptionRestorationTests(ITestOutputHelper output)
         {
             await server.FirstSubscribe.Task.WithTimeout(5000);
 
-            // Sync unsubscribe while the subscribe is in flight queues a fire-and-forget UNSUBSCRIBE
-            // behind it on the pending server, so even if the subscribe then times out (and Message.ComputeResult
-            // drops its late ack), the server still ends up unsubscribed.
+            // Sync unsubscribe while the subscribe is in flight queues the UNSUBSCRIBE behind it on the pending
+            // server, and does not wait for it: its reply cannot arrive before the subscribe's, so waiting would
+            // block for the whole timeout and then return or throw by whichever timer ran out first. Even if the
+            // subscribe then times out (and its late ack is dropped), the server still ends up unsubscribed.
             subscriber.Unsubscribe(channel);
             Assert.False(connection.TryGetSubscription(channel, out _));
             await Assert.ThrowsAsync<RedisTimeoutException>(() => pending.WithTimeout(5000));
@@ -345,13 +348,17 @@ public class SubscriptionRestorationTests(ITestOutputHelper output)
         finally { server.Release.Set(); }
     }
 
+    // a PUBLISH pinned to one server's ordinary connection
+    private static Task<long> PublishViaAsync(ConnectionMultiplexer connection, ServerEndPoint server, RedisChannel channel, RedisValue message)
+        => connection.Connections.ServerContext(server.EndPoint).SendAsync<long>($"{RedisCommand.PUBLISH}{(RedisValue)channel.ToString()}{message}").AsTask();
+
     private static async Task<long> PublishUntilZeroAsync(ConnectionMultiplexer connection, ServerEndPoint server, RedisChannel channel)
     {
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
         long count;
         do
         {
-            count = await connection.ExecuteAsyncImpl(Message.Create(-1, CommandFlags.None, RedisCommand.PUBLISH, channel, "probe"), ResultProcessor.Int64, null, server);
+            count = await PublishViaAsync(connection, server, channel, "probe");
             if (count == 0) break;
             await Task.Delay(50);
         }
@@ -395,15 +402,14 @@ public class SubscriptionRestorationTests(ITestOutputHelper output)
 
         // Make secondServer decline the first 3 cleanup unsubscribes with BUSY, then inject a stray subscribe on it.
         server.RefuseSecondUnsubscribes(3);
-        var stray = subscription.GetSubscriptionMessage(channel, ConnectionMultiplexer.SubscriptionAction.Subscribe, CommandFlags.None, internalCall: true);
-        await connection.ExecuteAsyncImpl(stray, subscription.Processor, null, secondServer).WithTimeout(5000);
+        await subscription.SendAsync(connection.DefaultSubscriber, channel, ConnectionMultiplexer.SubscriptionAction.Subscribe, CommandFlags.None, secondServer).WithTimeout(5000);
 
         // Heartbeat retries until secondServer accepts the unsubscribe and only firstServer remains subscribed.
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
         long count;
         do
         {
-            count = await connection.ExecuteAsyncImpl(Message.Create(-1, CommandFlags.None, RedisCommand.PUBLISH, probe, "probe"), ResultProcessor.Int64, null, firstServer);
+            count = await PublishViaAsync(connection, firstServer, probe, "probe");
             if (count == 1) break;
             await Task.Delay(50);
         }
@@ -411,7 +417,7 @@ public class SubscriptionRestorationTests(ITestOutputHelper output)
 
         Assert.Equal(1, count);
         Assert.Same(firstServer, subscription.GetAnyCurrentServer());
-        Assert.Equal(1, await connection.ExecuteAsyncImpl(Message.Create(-1, CommandFlags.None, RedisCommand.PUBLISH, probe, "after-cleanup"), ResultProcessor.Int64, null, firstServer));
+        Assert.Equal(1, await PublishViaAsync(connection, firstServer, probe, "after-cleanup"));
         await delivered.Task.WithTimeout(5000);
         Assert.Equal(1, Volatile.Read(ref deliveries));
     }

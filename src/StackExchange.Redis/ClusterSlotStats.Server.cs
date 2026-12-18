@@ -1,71 +1,94 @@
-using System;
+﻿using System;
 using System.Threading.Tasks;
+using StackExchange.Redis.Protocol;
 
 namespace StackExchange.Redis;
 
 internal partial class RedisServer
 {
+    // CLUSTER SLOT-STATS: a node-local read, as CLUSTER SLOTS is - it reports what the answering node
+    // tracks for itself, so it is safe to replay against that node.
     public ClusterSlotStatsResult? ClusterSlotStatsBySlotRange(int startSlot, int endSlot, CommandFlags flags = CommandFlags.None)
-        => ExecuteSync(GetClusterSlotStatsBySlotRangeMessage(startSlot, endSlot, flags), ClusterSlotStatsResult.Processor, server);
+        => Wait(SendClusterSlotStatsBySlotRange(startSlot, endSlot, flags));
 
     public Task<ClusterSlotStatsResult?> ClusterSlotStatsBySlotRangeAsync(int startSlot, int endSlot, CommandFlags flags = CommandFlags.None)
-        => ExecuteAsync(GetClusterSlotStatsBySlotRangeMessage(startSlot, endSlot, flags), ClusterSlotStatsResult.Processor, server);
+        => SendClusterSlotStatsBySlotRange(startSlot, endSlot, flags).AsTask(asyncState, flags);
 
     public ClusterSlotStatsResult? ClusterSlotStatsOrderBy(ClusterSlotStatsMetric metric, long limit = 0, Order order = Order.Descending, CommandFlags flags = CommandFlags.None)
-        => ExecuteSync(GetClusterSlotStatsOrderByMessage(metric, limit, order, flags), ClusterSlotStatsResult.Processor, server);
+        => Wait(SendClusterSlotStatsOrderBy(metric, limit, order, flags));
 
     public Task<ClusterSlotStatsResult?> ClusterSlotStatsOrderByAsync(ClusterSlotStatsMetric metric, long limit = 0, Order order = Order.Descending, CommandFlags flags = CommandFlags.None)
-        => ExecuteAsync(GetClusterSlotStatsOrderByMessage(metric, limit, order, flags), ClusterSlotStatsResult.Processor, server);
+        => SendClusterSlotStatsOrderBy(metric, limit, order, flags).AsTask(asyncState, flags);
 
-    /// <summary>
-    /// Builds <c>CLUSTER SLOT-STATS SLOTSRANGE start end</c>. A node-local read, as
-    /// <see cref="GetClusterSlotsMessage"/>: it reports what the answering node tracks for itself, so it is
-    /// safe to replay against that node.
-    /// </summary>
-    internal static Message GetClusterSlotStatsBySlotRangeMessage(int startSlot, int endSlot, CommandFlags flags)
+    /// <summary>Sends <c>CLUSTER SLOT-STATS SLOTSRANGE start end</c>.</summary>
+    private ValueTask<ClusterSlotStatsResult?> SendClusterSlotStatsBySlotRange(int startSlot, int endSlot, CommandFlags flags)
+        => Context.Raw.SendAsync(
+            $"{RedisCommand.CLUSTER}{ClusterSlotStatsSlotsRangeOperand.Create(startSlot, endSlot)}",
+            flags.WithRetryCategory(RespServerRetry.NodeLocalRead),
+            ClusterSlotStatsResult.Handler.Instance);
+
+    /// <summary>Sends <c>CLUSTER SLOT-STATS ORDERBY metric [LIMIT n] [ASC]</c>.</summary>
+    private ValueTask<ClusterSlotStatsResult?> SendClusterSlotStatsOrderBy(ClusterSlotStatsMetric metric, long limit, Order order, CommandFlags flags)
+        => Context.Raw.SendAsync(
+            $"{RedisCommand.CLUSTER}{ClusterSlotStatsOrderByOperand.Create(metric, limit, order)}",
+            flags.WithRetryCategory(RespServerRetry.NodeLocalRead),
+            ClusterSlotStatsResult.Handler.Instance);
+
+    /// <summary>The arguments of <c>CLUSTER SLOT-STATS SLOTSRANGE</c>: an inclusive slot range.</summary>
+    internal readonly struct ClusterSlotStatsSlotsRangeOperand(int startSlot, int endSlot) : IRespArgument
     {
-        if (startSlot < SlotRange.MinSlot || startSlot > SlotRange.MaxSlot) throw new ArgumentOutOfRangeException(nameof(startSlot));
-        if (endSlot < startSlot || endSlot > SlotRange.MaxSlot) throw new ArgumentOutOfRangeException(nameof(endSlot));
-        return Message.Create(
-            -1,
-            flags.WithCategory(NodeLocalRead),
-            RedisCommand.CLUSTER,
-            new RedisValue[] { RedisLiterals.SLOT_STATS, RedisLiterals.SLOTSRANGE, startSlot, endSlot });
+        /// <summary>Validates and builds; the operand itself writes blindly, so the checking happens once, here.</summary>
+        internal static ClusterSlotStatsSlotsRangeOperand Create(int startSlot, int endSlot)
+        {
+            if (startSlot < SlotRange.MinSlot || startSlot > SlotRange.MaxSlot) throw new ArgumentOutOfRangeException(nameof(startSlot));
+            if (endSlot < startSlot || endSlot > SlotRange.MaxSlot) throw new ArgumentOutOfRangeException(nameof(endSlot));
+            return new(startSlot, endSlot);
+        }
+
+        public void WriteTo(scoped ref RespRequestBuilder handler)
+        {
+            handler.AppendFormatted(RespLiterals.SlotStats);
+            handler.AppendFormatted(RespLiterals.SlotsRange);
+            handler.AppendFormatted((RedisValue)startSlot);
+            handler.AppendFormatted((RedisValue)endSlot);
+        }
     }
 
     /// <summary>
-    /// Builds <c>CLUSTER SLOT-STATS ORDERBY metric [LIMIT n] [ASC]</c>; the server defaults (all slots,
-    /// descending) are expressed by omission.
+    /// The arguments of <c>CLUSTER SLOT-STATS ORDERBY</c>: the metric (as the server spells it, lower-case
+    /// and hyphenated), then <c>LIMIT</c> and <c>ASC</c> only when they say something the server default
+    /// (all slots, descending) does not.
     /// </summary>
-    internal static Message GetClusterSlotStatsOrderByMessage(ClusterSlotStatsMetric metric, long limit, Order order, CommandFlags flags)
+    internal readonly struct ClusterSlotStatsOrderByOperand(ClusterSlotStatsMetric metric, long limit, Order order) : IRespArgument
     {
-        if (limit < 0) throw new ArgumentOutOfRangeException(nameof(limit));
-        var metricValue = metric switch
+        /// <inheritdoc cref="ClusterSlotStatsSlotsRangeOperand.Create"/>
+        internal static ClusterSlotStatsOrderByOperand Create(ClusterSlotStatsMetric metric, long limit, Order order)
         {
-            ClusterSlotStatsMetric.KeyCount => KeyCountMetric,
-            ClusterSlotStatsMetric.CpuTime => CpuMetric,
-            ClusterSlotStatsMetric.MemoryBytes => MemoryMetric,
-            ClusterSlotStatsMetric.NetworkBytesIn => NetworkInMetric,
-            ClusterSlotStatsMetric.NetworkBytesOut => NetworkOutMetric,
-            _ => throw new ArgumentOutOfRangeException(nameof(metric)),
-        };
-        flags = flags.WithCategory(NodeLocalRead);
-        RedisValue[] values = (limit > 0, order) switch
-        {
-            (false, Order.Descending) => [RedisLiterals.SLOT_STATS, RedisLiterals.ORDERBY, metricValue],
-            (false, _) => [RedisLiterals.SLOT_STATS, RedisLiterals.ORDERBY, metricValue, RedisLiterals.ASC],
-            (true, Order.Descending) => [RedisLiterals.SLOT_STATS, RedisLiterals.ORDERBY, metricValue, RedisLiterals.LIMIT, limit],
-            (true, _) => [RedisLiterals.SLOT_STATS, RedisLiterals.ORDERBY, metricValue, RedisLiterals.LIMIT, limit, RedisLiterals.ASC],
-        };
-        return Message.Create(-1, flags, RedisCommand.CLUSTER, values);
-    }
+            if (limit < 0) throw new ArgumentOutOfRangeException(nameof(limit));
+            if (metric is < ClusterSlotStatsMetric.KeyCount or > ClusterSlotStatsMetric.NetworkBytesOut) throw new ArgumentOutOfRangeException(nameof(metric));
+            return new(metric, limit, order);
+        }
 
-    // the ORDERBY metric tokens, as the server spells them (lower-case, hyphenated - unlike the
-    // upper-case option literals in RedisLiterals)
-    private static readonly RedisValue
-        KeyCountMetric = RedisValue.FromRaw("key-count"u8),
-        CpuMetric = RedisValue.FromRaw("cpu-usec"u8),
-        MemoryMetric = RedisValue.FromRaw("memory-bytes"u8),
-        NetworkInMetric = RedisValue.FromRaw("network-bytes-in"u8),
-        NetworkOutMetric = RedisValue.FromRaw("network-bytes-out"u8);
+        public void WriteTo(scoped ref RespRequestBuilder handler)
+        {
+            handler.AppendFormatted(RespLiterals.SlotStats);
+            handler.AppendFormatted(RespLiterals.OrderBy);
+            handler.AppendFormatted(metric switch
+            {
+                ClusterSlotStatsMetric.CpuTime => RespLiterals.CpuUsecMetric,
+                ClusterSlotStatsMetric.MemoryBytes => RespLiterals.MemoryBytesMetric,
+                ClusterSlotStatsMetric.NetworkBytesIn => RespLiterals.NetworkBytesInMetric,
+                ClusterSlotStatsMetric.NetworkBytesOut => RespLiterals.NetworkBytesOutMetric,
+                _ => RespLiterals.KeyCountMetric,
+            });
+
+            if (limit > 0)
+            {
+                handler.AppendFormatted(RespLiterals.Limit);
+                handler.AppendFormatted((RedisValue)limit);
+            }
+
+            if (order != Order.Descending) handler.AppendFormatted(RespLiterals.Asc);
+        }
+    }
 }

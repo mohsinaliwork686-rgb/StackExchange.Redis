@@ -171,18 +171,12 @@ public class PublishRoutingUnitTests(ITestOutputHelper log)
         var error = await Record.ExceptionAsync(() => subscriber.UnsubscribeAsync(channel));
         var queue = await subscriber.SubscribeAsync(channel, CommandFlags.DemandMaster);
         Assert.Equal(server.Replica, subscriber.SubscribedEndpoint(channel));
+        // A stale subscription on the old primary would deliver a second copy; the server-side count is the
+        // deterministic check (v4 has no internal round trip on the subscription connection to drain with).
+        Assert.Equal(1, server.ForAllClients(channel, static (client, _) => client.SubscriptionCount));
+
         await subscriber.PublishAsync(channel, "once", CommandFlags.DemandMaster);
-
-        // A stale subscription can deliver a second copy on the old primary. Drain both connections before checking.
-        foreach (var endpoint in conn.GetEndPoints())
-        {
-            var ping = Message.Create(-1, CommandFlags.None, RedisCommand.PING);
-            ping.SetForSubscriptionBridge();
-            var target = conn.GetServerEndPoint(endpoint, ServerProvenance.Configured);
-            await conn.ExecuteAsyncImpl(ping, ResultProcessor.ResponseTimer, null, target).WithTimeout(5000);
-        }
-
-        Assert.True(queue.TryRead(out var message));
+        var message = await queue.ReadAsync().AsTask().WithTimeout(5000);
         Assert.Equal("once", message.Message);
         Assert.False(queue.TryRead(out _));
         Assert.Null(error);

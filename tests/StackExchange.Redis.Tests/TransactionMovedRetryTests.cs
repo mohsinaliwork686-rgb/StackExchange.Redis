@@ -87,6 +87,7 @@ public class TransactionMovedRetryTests(ITestOutputHelper output, SharedConnecti
         var wrong = muxer.GetServerSnapshot().ToArray().FirstOrDefault(s => !s.IsReplica && s.IsConnected && !Equals(s.EndPoint, owner.EndPoint));
         Assert.SkipWhen(wrong is null, "Needs a cluster with at least two primaries");
         muxer.ServerSelectionStrategy.UpdateClusterRange(slot, slot, wrong!);
+        muxer.ConnectionsIfCreated!.MoveSlotForTest(slot, wrong!.EndPoint); // v4 routes by its own map first
         Log($"slot {slot}: owner {Format.ToString(owner.EndPoint)}, pointed at {Format.ToString(wrong!.EndPoint)}");
     }
 }

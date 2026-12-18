@@ -12,7 +12,18 @@ namespace StackExchange.Redis
     /// <summary>
     /// Describes functionality that is common to both standalone redis servers and redis clusters.
     /// </summary>
-    public partial interface IDatabaseAsync : IRedisAsync
+    /// <remarks>
+    /// <para>
+    /// <b>Carries <see cref="IRespKeyspaceTarget"/></b>, which is what lets a batch or a
+    /// transaction offer the command groups by name - <c>tran.Strings.SetAsync(...)</c> - rather than only
+    /// through a cast. That makes <c>Context</c> a required member for anyone implementing this interface,
+    /// including mocks and wrappers, and it is a deliberate break: adding to this family has historically
+    /// been the only way to add functionality here, which is precisely the problem the context surface
+    /// exists to end. Every addition after this one is an extension member on the context, so this is
+    /// meant to be the last time.
+    /// </para>
+    /// </remarks>
+    public partial interface IDatabaseAsync : IRedisAsync, IRespKeyspaceTarget
     {
         /// <inheritdoc cref="IDatabase.Database" />
         int Database { get; }
@@ -23,7 +34,7 @@ namespace StackExchange.Redis
         /// <param name="asyncState">The async state to set on the created transaction.</param>
         /// <remarks>Unlike <see cref="IDatabase.CreateTransaction(object?)"/>, this offers no synchronous
         /// execution, so it is usable from async-only databases such as one created via
-        /// <see cref="Availability.DatabaseExtensions.WithRetry"/>.</remarks>
+        /// <see cref="Availability.DatabaseExtensions.WithRetry(IDatabaseAsync, Availability.RetryPolicy?)"/>.</remarks>
         ITransactionAsync CreateTransaction(object? asyncState = null);
 
         /// <summary>
@@ -276,15 +287,12 @@ namespace StackExchange.Redis
         Task<bool> KeyMoveAsync(RedisKey key, int database, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.KeyBless(RedisKey, BlessFlags, CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
         Task<bool> KeyBlessAsync(RedisKey key, BlessFlags bless, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.KeyUnbless(RedisKey, BlessFlags, CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
         Task<bool> KeyUnblessAsync(RedisKey key, BlessFlags bless, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.KeyBlessFlags(RedisKey, CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
         Task<BlessFlags> KeyBlessFlagsAsync(RedisKey key, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.KeyPersist(RedisKey, CommandFlags)"/>
@@ -447,12 +455,10 @@ namespace StackExchange.Redis
         Task<long> SetAddAsync(RedisKey key, RedisValue[] values, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.SetAdd(RedisKey, RedisValue, Expiration, When, CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
 #pragma warning disable RS0026 // similar overloads
         Task<bool> SetAddAsync(RedisKey key, RedisValue value, Expiration expiry, When when = When.Always, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.SetAdd(RedisKey, RedisValue[], Expiration, When, CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
         Task<bool> SetAddAsync(RedisKey key, RedisValue[] values, Expiration expiry, When when = When.Always, CommandFlags flags = CommandFlags.None);
 #pragma warning restore RS0026
 
@@ -484,25 +490,20 @@ namespace StackExchange.Redis
         Task<long> SetLengthAsync(RedisKey key, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.SetMemberExpire(RedisKey, RedisValue[], TimeSpan, ExpireWhen, CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
 #pragma warning disable RS0026 // similar overloads
         Task<ExpireResult[]> SetMemberExpireAsync(RedisKey key, RedisValue[] members, TimeSpan expiry, ExpireWhen when = ExpireWhen.Always, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.SetMemberExpire(RedisKey, RedisValue[], DateTime, ExpireWhen, CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
         Task<ExpireResult[]> SetMemberExpireAsync(RedisKey key, RedisValue[] members, DateTime expiry, ExpireWhen when = ExpireWhen.Always, CommandFlags flags = CommandFlags.None);
 #pragma warning restore RS0026
 
         /// <inheritdoc cref="IDatabase.SetMemberGetExpireDateTime(RedisKey, RedisValue[], CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
         Task<long[]> SetMemberGetExpireDateTimeAsync(RedisKey key, RedisValue[] members, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.SetMemberGetTimeToLive(RedisKey, RedisValue[], CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
         Task<long[]> SetMemberGetTimeToLiveAsync(RedisKey key, RedisValue[] members, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.SetMemberPersist(RedisKey, RedisValue[], CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
         Task<PersistResult[]> SetMemberPersistAsync(RedisKey key, RedisValue[] members, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.SetMembers(RedisKey, CommandFlags)"/>
@@ -712,15 +713,12 @@ namespace StackExchange.Redis
         Task<SortedSetPopResult> SortedSetPopAsync(RedisKey[] keys, long count, Order order = Order.Ascending, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.SortedSetMove(RedisKey, RedisKey, Order, long?, CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
         Task<SortedSetEntry[]?> SortedSetMoveAsync(RedisKey sourceKey, RedisKey destinationKey, Order order = Order.Ascending, long? count = null, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.SortedSetMoveByScore(RedisKey, RedisKey, double, double, Exclude, long?, CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
         Task<SortedSetEntry[]?> SortedSetMoveByScoreAsync(RedisKey sourceKey, RedisKey destinationKey, double start, double stop, Exclude exclude = Exclude.None, long? count = null, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.SortedSetMoveMembers(RedisKey, RedisKey, RedisValue[], When, CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
         Task<SortedSetEntry[]?> SortedSetMoveMembersAsync(RedisKey sourceKey, RedisKey destinationKey, RedisValue[] members, When when = When.Always, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.StreamAcknowledge(RedisKey, RedisValue, RedisValue, CommandFlags)"/>
@@ -730,6 +728,7 @@ namespace StackExchange.Redis
         Task<long> StreamAcknowledgeAsync(RedisKey key, RedisValue groupName, RedisValue[] messageIds, CommandFlags flags = CommandFlags.None);
 
 #pragma warning disable RS0026 // similar overloads
+
         /// <inheritdoc cref="IDatabase.StreamAcknowledgeAndDelete(RedisKey, RedisValue, StreamTrimMode, RedisValue, CommandFlags)"/>
         Task<StreamTrimResult> StreamAcknowledgeAndDeleteAsync(RedisKey key, RedisValue groupName, StreamTrimMode mode, RedisValue messageId, CommandFlags flags = CommandFlags.None);
 
@@ -750,6 +749,7 @@ namespace StackExchange.Redis
         Task<RedisValue> StreamAddAsync(RedisKey key, NameValueEntry[] streamPairs, RedisValue? messageId, int? maxLength, bool useApproximateMaxLength, CommandFlags flags);
 
 #pragma warning disable RS0026 // similar overloads
+
         /// <inheritdoc cref="IDatabase.StreamAdd(RedisKey, RedisValue, RedisValue, RedisValue?, long?, bool, long?, StreamTrimMode, CommandFlags)"/>
         Task<RedisValue> StreamAddAsync(RedisKey key, RedisValue streamField, RedisValue streamValue, RedisValue? messageId = null, long? maxLength = null, bool useApproximateMaxLength = false, long? limit = null, StreamTrimMode trimMode = StreamTrimMode.KeepReferences, CommandFlags flags = CommandFlags.None);
 
@@ -799,6 +799,7 @@ namespace StackExchange.Redis
         Task<bool> StreamCreateConsumerGroupAsync(RedisKey key, RedisValue groupName, RedisValue? position = null, bool createStream = true, CommandFlags flags = CommandFlags.None);
 
 #pragma warning disable RS0026
+
         /// <inheritdoc cref="IDatabase.StreamDelete(RedisKey, RedisValue[], CommandFlags)"/>
         Task<long> StreamDeleteAsync(RedisKey key, RedisValue[] messageIds, CommandFlags flags = CommandFlags.None);
 
@@ -908,7 +909,6 @@ namespace StackExchange.Redis
         Task<long> StringBitPositionAsync(RedisKey key, bool bit, long start = 0, long end = -1, StringIndexType indexType = StringIndexType.Byte, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.StringBitPositions(RedisKey, bool, long, long, StringIndexType, long?, CommandFlags)"/>
-        [Experimental(Experiments.Server_8_12, UrlFormat = Experiments.UrlFormat)]
         Task<long[]> StringBitPositionsAsync(RedisKey key, bool bit, long start = 0, long end = -1, StringIndexType indexType = StringIndexType.Byte, long? limit = null, CommandFlags flags = CommandFlags.None);
 
         /// <inheritdoc cref="IDatabase.StringDecrement(RedisKey, long, CommandFlags)"/>

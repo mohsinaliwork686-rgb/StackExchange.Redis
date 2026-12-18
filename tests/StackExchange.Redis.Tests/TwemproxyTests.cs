@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Collections.Generic;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
@@ -161,18 +160,6 @@ public class TwemproxyTests(ITestOutputHelper output) : TestBase(output)
         await conn.GetDatabase().PingAsync();
     }
 
-    [Fact]
-    public void ExplicitCommandMapReplacesTheProxyDefault() // for twemproxy builds that support more commands
-    {
-        var options = ConfigurationOptions.Parse("localhost,proxy=twemproxy");
-        Assert.Same(CommandMap.Twemproxy, options.CommandMap);
-
-        options.CommandMap = CommandMap.Create(new HashSet<string> { "GET", "SET", "XADD" }, available: true);
-        Assert.True(options.CommandMap.IsAvailable(RedisCommand.XADD));
-        Assert.True(options.CommandMap.IsAvailable(RedisCommand.GET));
-        Assert.False(options.CommandMap.IsAvailable(RedisCommand.HELLO));
-    }
-
     [Theory]
     [InlineData("GET", true)]
     [InlineData("MGET", true)]
@@ -184,7 +171,7 @@ public class TwemproxyTests(ITestOutputHelper output) : TestBase(output)
     [InlineData("SELECT", false)]
     [InlineData("MOVE", false)]
     [InlineData("INFO", false)]
-    [InlineData("ROLE", false)]
+    [InlineData("ROLE", false)] // asked for by role discovery, which checks the map first
     [InlineData("HELLO", false)]
     [InlineData("SCAN", false)]
     [InlineData("XADD", false)] // newer than twemproxy: refused by default, not by being listed

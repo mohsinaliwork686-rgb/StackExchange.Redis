@@ -136,16 +136,13 @@ public class PreferAnyUnitTests(ITestOutputHelper log)
         }
     }
 
+    // v3 checks these on Message; v4 has no Message, and the same rules live in CommandFlagsInternal, where the
+    // write path (DemandPrimary) and the router (ThrowIfPreferAnyCombined) use them
     [Fact]
-    public void PrimaryOnlyMessagesDemandThePrimary()
+    public void PrimaryOnlyCommandsDemandThePrimary()
     {
-        var message = Message.Create(0, CommandFlags.PreferAny | CommandFlags.FireAndForget, RedisCommand.SET, (RedisKey)"key", (RedisValue)"value");
-        Assert.True(message.IsPrimaryOnly());
-        Assert.Equal(CommandFlags.DemandMaster | CommandFlags.FireAndForget, message.Flags & (CommandFlags)0x1F);
-
-        var read = Message.Create(0, CommandFlags.PreferAny, RedisCommand.GET, (RedisKey)"key");
-        Assert.False(read.IsPrimaryOnly());
-        Assert.Equal(CommandFlags.PreferAny, Message.GetPrimaryReplicaFlags(read.Flags));
+        var flags = CommandFlagsInternal.DemandPrimary(CommandFlags.PreferAny | CommandFlags.FireAndForget, RedisCommand.SET);
+        Assert.Equal(CommandFlags.DemandMaster | CommandFlags.FireAndForget, flags & (CommandFlags)0x1F);
     }
 
     [Theory]
@@ -156,15 +153,15 @@ public class PreferAnyUnitTests(ITestOutputHelper log)
     [InlineData(CommandFlags.PreferReplica, CommandFlags.PreferReplica)]
     [InlineData(CommandFlags.DemandReplica, CommandFlags.DemandReplica)]
     public void GetPrimaryReplicaFlags(CommandFlags flags, CommandFlags expected)
-        => Assert.Equal(expected, Message.GetPrimaryReplicaFlags(flags));
+        => Assert.Equal(expected, CommandFlagsInternal.GetPrimaryReplicaFlags(flags));
 
     [Theory]
     [InlineData(CommandFlags.PreferAny | CommandFlags.DemandMaster)]
     [InlineData(CommandFlags.PreferAny | CommandFlags.PreferReplica)]
     [InlineData(CommandFlags.PreferAny | CommandFlags.DemandReplica)]
-    public void CombiningPreferAnyWithOtherPrimaryReplicaOptionsThrowsAtMessageCreation(CommandFlags flags)
+    public void CombiningPreferAnyWithOtherPrimaryReplicaOptionsThrowsWhenChecked(CommandFlags flags)
     {
-        var ex = Assert.Throws<ArgumentException>(() => Message.Create(0, flags, RedisCommand.GET, (RedisKey)"key"));
+        var ex = Assert.Throws<ArgumentException>(() => CommandFlagsInternal.ThrowIfPreferAnyCombined(flags));
         Assert.Equal("flags", ex.ParamName);
     }
 
@@ -174,7 +171,7 @@ public class PreferAnyUnitTests(ITestOutputHelper log)
     [InlineData(CommandFlags.PreferMaster)]
     public void SetPrimaryReplicaFlagsReplacesPreferAny(CommandFlags replacement)
     {
-        var flags = Message.SetPrimaryReplicaFlags(CommandFlags.PreferAny | CommandFlags.FireAndForget, replacement);
+        var flags = CommandFlagsInternal.SetPrimaryReplicaFlags(CommandFlags.PreferAny | CommandFlags.FireAndForget, replacement);
         Assert.Equal(replacement | CommandFlags.FireAndForget, flags);
     }
 }

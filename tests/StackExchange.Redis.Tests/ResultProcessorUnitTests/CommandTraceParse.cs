@@ -1,4 +1,6 @@
-using System;
+﻿using System;
+using RESPite.Messages;
+using StackExchange.Redis.Protocol;
 using Xunit;
 
 namespace StackExchange.Redis.Tests.ResultProcessorUnitTests;
@@ -10,6 +12,8 @@ namespace StackExchange.Redis.Tests.ResultProcessorUnitTests;
 /// </summary>
 public class CommandTraceParse(ITestOutputHelper log) : ResultProcessorUnitTest(log)
 {
+    private static readonly IRespHandler<CommandTrace[]> SlowLog = new SlowLogShape();
+
     private const string FourFields = "*1\r\n*4\r\n:14\r\n:1309448221\r\n:15000\r\n*1\r\n$4\r\nping\r\n";
     private const string SixFields = "*1\r\n*6\r\n:14\r\n:1309448221\r\n:15000\r\n*1\r\n$4\r\nping\r\n$15\r\n127.0.0.1:60525\r\n$6\r\nworker\r\n";
     private const string SevenFields = "*1\r\n*7\r\n:14\r\n:1309448221\r\n:15000\r\n*1\r\n$4\r\nping\r\n$15\r\n127.0.0.1:60525\r\n$6\r\nworker\r\n:1\r\n";
@@ -23,7 +27,7 @@ public class CommandTraceParse(ITestOutputHelper log) : ResultProcessorUnitTest(
     [InlineData(EightFields)] // 8.12+: estimated CPU time
     public void CoreFieldsParseAtEveryLength(string resp)
     {
-        var result = Execute(resp, CommandTrace.Processor)!;
+        var result = Execute(resp, SlowLog)!;
         var entry = Assert.Single(result);
         Assert.Equal(14, entry.UniqueId);
         Assert.Equal(RedisBase.UnixEpoch.AddSeconds(1309448221), entry.Time);
@@ -37,14 +41,14 @@ public class CommandTraceParse(ITestOutputHelper log) : ResultProcessorUnitTest(
     [InlineData(SevenFields)]
     public void CpuTimeNullWhenNotReported(string resp)
     {
-        var entry = Assert.Single(Execute(resp, CommandTrace.Processor)!);
+        var entry = Assert.Single(Execute(resp, SlowLog)!);
         Assert.Null(entry.CpuTime);
     }
 
     [Fact]
     public void CpuTimeReportedFrom812()
     {
-        var entry = Assert.Single(Execute(EightFields, CommandTrace.Processor)!);
+        var entry = Assert.Single(Execute(EightFields, SlowLog)!);
         Assert.Equal(TimeSpan.FromTicks(12345 * 10), entry.CpuTime); // 12,345us
     }
 
@@ -53,7 +57,13 @@ public class CommandTraceParse(ITestOutputHelper log) : ResultProcessorUnitTest(
     {
         // the server reports 0 for a blocked command, one under 10ms, or off-cpu-tracking off;
         // that is distinct from a pre-8.12 server not reporting the field at all
-        var entry = Assert.Single(Execute(EightFieldsZeroCpu, CommandTrace.Processor)!);
+        var entry = Assert.Single(Execute(EightFieldsZeroCpu, SlowLog)!);
         Assert.Equal(TimeSpan.Zero, entry.CpuTime);
+    }
+
+    // the parse SLOWLOG GET's handler delegates to
+    private sealed class SlowLogShape : IRespHandler<CommandTrace[]>
+    {
+        public CommandTrace[] Parse(ref RespReader reader) => CommandTrace.ParseArray(ref reader)!;
     }
 }

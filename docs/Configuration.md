@@ -151,9 +151,10 @@ Additional code-only options:
     - `SocketManager.Shared`: Use a shared dedicated thread pool for _all_ multiplexers (defaults to 10 threads) - best balance for most scenarios.
     - `SocketManager.ThreadPool`: Use the build-in .NET thread pool for scheduling. This can perform better for very small numbers of cores or with large apps on large machines that need to use more than 10 threads (total, across all multiplexers) under load. **Important**: this option isn't the default because it's subject to thread pool growth/starvation and if for example synchronous calls are waiting on a redis command to come back to unblock other threads, stalls/hangs can result. Use with caution, especially if you have sync-over-async work in play.
 - HighIntegrity - Default: `false`
-  - This enables sending a sequence check command after _every single command_ sent to Redis. This is an opt-in option that incurs overhead to add this integrity check which isn't in the Redis protocol (RESP2/3) itself. The impact on this for a given workload depends on the number of commands, size of payloads, etc. as to how proportionately impactful it will be - you should test with your workloads to assess this.
+  - This enables sending a sequence check command after _every single command_ sent to Redis. This is an opt-in option that incurs overhead to add this integrity check which isn't in the Redis protocol (RESP2/3) itself. The impact on this for a given workload depends on the number of commands, size of payloads, etc. as to how proportionately impactful it will be - you should test with your workload before enabling it.
   - This is especially relevant if your primary use case is all strings (e.g. key/value caching) where the protocol would otherwise not error.
   - Intended for cases where network drops (e.g. bytes from the Redis stream, not packet loss) are suspected and integrity of responses is critical.
+  - How it works: each command on an interactive connection is followed, in the same write, by an `ECHO` of a 4-byte sequence token (a per-connection counter; `ECHO` is sent under the configured `CommandMap`'s spelling). A reply is not handed to its caller until the check behind it comes back with the expected token. If anything else arrives, the command fails with a `RedisConnectionException` whose `FailureType` is `ResponseIntegrityFailure`, the connection is closed (which fails everything else pending on it, and raises `ConnectionFailed` with that type), and the client reconnects. Commands inside a `WATCH`/`MULTI` span are not individually checked, because the server would queue the check too; the `EXEC` (or `UNWATCH`/`DISCARD`) that closes the span is, and validates all of it. Subscription connections are never checked: their stream is deliveries, not replies.
   - The check uses `ECHO`, so it is not applied to connections to sentinel servers (which do not support `ECHO`), or where a command map disables `ECHO`. When connecting through sentinel (`serviceName`), the connection to the primary is still checked.
 - HeartbeatConsistencyChecks - Default: `false`
   - Allows _always_ sending keepalive checks even if a connection isn't idle. This trades extra commands (per `HeartbeatInterval` - default 1 second) to check the network stream for consistency. If any data was lost, the result won't be as expected and the connection will be terminated ASAP. This is a check to react to any data loss at the network layer as soon as possible.
@@ -170,12 +171,15 @@ Additional code-only options:
   - Whether exceptions include performance counter details (CPU usage, etc); note that this can be problematic on some platforms
 - RequestBufferPool (`MemoryPool<byte>`) - Default: `null`
   - The buffer pool to use when buffering requests; when `null`, a shared default pool is used
+  - Covers the socket's write buffers and the copy a request is held in until it is written (requests too large for the client's small inline buffer). Short-lived scratch space used while a request is being composed is not rented from it. A write buffer that is in use when a connection is torn down is left to the garbage collector rather than returned, so a pool that counts outstanding rentals can see one per closed connection.
 - ResponseBufferPool (`MemoryPool<byte>`) - Default: `null`
   - The buffer pool to use when buffering responses (and for allocating `Lease<byte>` results); when `null`, a shared default pool is used
 - CircuitBreaker (`CircuitBreaker`) - Default: `null`
   - **Client-side geographic failover.** A per-connection circuit breaker that *passively* observes the outcome of normal traffic and tears the connection down when it becomes unstable. When the connection is a member of a connection group, this flows in from `MultiGroupOptions.CircuitBreaker` if not set explicitly. See [Client-side geographic failover](Failover)
 - HealthCheck (`HealthCheck`) - Default: `null`
   - **Client-side geographic failover.** An *active* health check used when the connection is a member of a connection group; when `null`, the group-level `MultiGroupOptions.HealthCheck` is used. See [Client-side geographic failover](Failover)
+- ClientCache (`CacheOptions`) - Default: `null`
+  - Enables client-side caching of reads, kept current by server-assisted invalidation; requires RESP3. `null` means no cache. Not for a connection group member: there the cache is set once, on `MultiGroupOptions.ClientCache`, and a member that sets its own is refused. See [Client-side caching](ClientSideCaching)
 
 Tokens in the configuration string are comma-separated; any without an `=` sign are assumed to be redis server endpoints. Endpoints without an explicit port will use 6379 if ssl is not enabled, and 6380 if ssl is enabled.
 Tokens starting with `$` are taken to represent command maps, for example: `$config=cfg`.
@@ -281,7 +285,16 @@ With `Proxy.Twemproxy` the client works within what twemproxy supports, and refu
 - a multi-key command whose keys hash to different slots throws `RedisCommandException`, as for cluster; use [hash tags](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#hash-tags) (`{user:1}:a`, `{user:1}:b`) to keep related keys together;
 - `CommandMap.Twemproxy` lists the commands twemproxy supports (as of twemproxy 0.5.0); any other command, including anything newer such as streams, vector sets or hash-field expiration, throws `RedisCommandException`.
 
-If you use a twemproxy build or fork that supports more commands, set `CommandMap` yourself; an explicit `CommandMap` takes precedence over the one `Proxy.Twemproxy` implies. For example, `CommandMap.Create(new HashSet<string> { "GET", "SET", "XADD", /* ... */ }, available: true)` makes exactly the listed commands available.
+If you run a twemproxy fork, or a later version, that supports more commands, supply your own `CommandMap` instead. `CommandMap.Create` takes the set of commands that should be available, so start from the commands your proxy accepts:
+
+```csharp
+var options = new ConfigurationOptions
+{
+    EndPoints = { "my-server" },
+    Proxy = Proxy.Twemproxy,
+    CommandMap = CommandMap.Create(new HashSet<string> { "GET", "SET", "XADD", /* ... */ }, available: true),
+};
+```
 
 ##envoyproxy
 ---

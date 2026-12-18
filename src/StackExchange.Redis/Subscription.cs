@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Net;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -30,6 +31,13 @@ public partial class ConnectionMultiplexer
         private readonly object _registrationLock = new();
         private int _isRetired;
         private int _unsubscribeRetryNeeded;
+        private int _restoreOwed;
+
+        /// <summary>
+        /// An internal restore deferred to the subscribe in flight; if that attempt fails, the restore is owed a retry,
+        /// since the restore paths are event-driven and nothing else would bring the subscription back.
+        /// </summary>
+        private protected void NoteRestoreDeferred() => Volatile.Write(ref _restoreOwed, 1);
 
         /// <summary>
         /// Held while retiring this subscription, see <see cref="TryAdd"/>.
@@ -37,30 +45,97 @@ public partial class ConnectionMultiplexer
         internal object RegistrationLock => _registrationLock;
 
         /// <summary>
-        /// Whether this subscription has been retired (its last handler/queue was removed, or it was explicitly
-        /// unsubscribed). Safely readable without holding <see cref="RegistrationLock"/>.
+        /// Whether this subscription has been retired: its last handler/queue was removed, or it was unsubscribed
+        /// outright. Readable without <see cref="RegistrationLock"/>, which only orders retiring against adding.
         /// </summary>
         internal bool IsRetired => Volatile.Read(ref _isRetired) != 0;
 
         internal void MarkRetired() => Interlocked.Exchange(ref _isRetired, 1);
 
         /// <summary>
-        /// Marks that an unsubscribe attempt for this retired subscription failed, timed out, or had to be deferred,
-        /// so the next heartbeat/restore pass should re-issue it.
+        /// Record that an unsubscribe for this retired subscription was declined, timed out, was never written, or
+        /// had to be deferred, so that the next heartbeat (or restore) re-issues it.
         /// </summary>
         internal void MarkUnsubscribeRetryNeeded() => Interlocked.Exchange(ref _unsubscribeRetryNeeded, 1);
 
         /// <summary>
-        /// Atomically consumes the retry-needed flag so the heartbeat does not re-send an unsubscribe that is
-        /// merely waiting for its reply from a slow server.
+        /// Consume the retry-needed flag; consumed before re-issuing, so that an unsubscribe merely waiting on a slow
+        /// server's reply is not sent again on every heartbeat.
         /// </summary>
         internal bool TryTakeUnsubscribeRetryNeeded() => Interlocked.Exchange(ref _unsubscribeRetryNeeded, 0) != 0;
 
         /// <summary>
+        /// A retired, single-node record of a registration this client made but does not want - a stray acknowledgement
+        /// (see <see cref="TryAdoptEndpoint"/>) - so that unsubscribing it is retried like any other retirement.
+        /// </summary>
+        /// <param name="server">The server holding the stray registration.</param>
+        internal static Subscription ForStray(ServerEndPoint server)
+        {
+            var stray = new SingleNodeSubscription(CommandFlags.None);
+            stray._subscribed = true; // placed through the core, so asked of the core, see IsLiveOn
+            stray.AddEndpoint(server);
+            stray.MarkRetired();
+            return stray;
+        }
+
+        /// <summary>A subscribe of this subscription to <paramref name="server"/> failed.</summary>
+        /// <param name="subscriber">Owns the multiplexer.</param>
+        /// <param name="channel">The channel or pattern.</param>
+        /// <param name="server">The server the subscribe was written to.</param>
+        /// <param name="fault">How it failed.</param>
+        private void OnSubscribeFailed(RedisSubscriber subscriber, in RedisChannel channel, ServerEndPoint server, Exception fault)
+        {
+            var multiplexer = subscriber.multiplexer;
+            if (!IsRetired) multiplexer.OnSubscribeAttemptFailed(fault); // the heartbeat retries it, if it can pass
+
+            if (IsRetired)
+            {
+                // retired while it was in flight, and it may yet have registered (a timeout says nothing either way):
+                // nothing will retire that - unless an unsubscribe already went out behind it, whose reply settles it
+                if (!TryConsumePendingUnsubscribe(server)) OnUnsubscribeIncomplete(multiplexer, channel, server);
+                return;
+            }
+
+            if (fault is RedisTimeoutException && IsLiveOn(server))
+            {
+                // A timeout is the one failure that leaves the server's state unknown: the subscribe may still land, and
+                // its acknowledgement will reach nobody. Track the server as a possible stray; the retiring logic drops
+                // the record if the subscription comes back to that server, and unsubscribes it if the subscription lands
+                // elsewhere or is retired - rather than it delivering everything twice.
+                var stray = ForStray(server);
+                stray.MarkUnsubscribeRetryNeeded();
+                multiplexer.TrackRetiringSubscription(stray, channel);
+            }
+
+            // a restore that deferred to this attempt is owed another try now that it has failed
+            if (Interlocked.Exchange(ref _restoreOwed, 0) != 0)
+            {
+                var target = channel;
+                _ = Task.Run(() => EnsureSubscribedToServerAsync(subscriber, target, CommandFlags.None, internalCall: true)).ObserveErrors();
+            }
+        }
+
+        /// <summary>
+        /// An unsubscribe of this retired subscription from <paramref name="server"/> did not complete - declined
+        /// (<c>BUSY</c>, <c>LOADING</c>, ...), timed out, or never written - so the server may still hold the
+        /// registration, pushing messages nothing receives. While that connection is up, record the server and have
+        /// the multiplexer retry; a dropped connection takes the registration with it.
+        /// </summary>
+        /// <param name="multiplexer">Tracks the retirement.</param>
+        /// <param name="channel">The channel or pattern.</param>
+        /// <param name="server">The server that may still hold it.</param>
+        internal void OnUnsubscribeIncomplete(ConnectionMultiplexer multiplexer, in RedisChannel channel, ServerEndPoint server)
+        {
+            if (!IsRetired || !IsLiveOn(server)) return;
+
+            RecordRetiringEndpoint(server);
+            MarkUnsubscribeRetryNeeded();
+            multiplexer.TrackRetiringSubscription(this, channel);
+        }
+
+        /// <summary>
         /// Adds a handler and/or queue, unless this subscription has been retired (in which case the caller should
-        /// look it up again, which yields a fresh one). Note: a synchronous <c>Unsubscribe</c> holds
-        /// <see cref="RegistrationLock"/> across its round trip, so a concurrent <c>SubscribeAsync</c> to the same
-        /// channel will wait for it here.
+        /// look it up again, which yields a fresh one).
         /// </summary>
         internal bool TryAdd(Action<RedisChannel, RedisValue>? handler, ChannelMessageQueue? queue)
         {
@@ -73,60 +148,80 @@ public partial class ConnectionMultiplexer
         }
 
         public CommandFlags Flags { get; }
-        public ResultProcessor.TrackSubscriptionsProcessor Processor { get; }
 
         internal abstract bool IsConnectedAny();
         internal abstract bool IsConnectedTo(EndPoint endpoint);
 
-        // Called when a (P|S)SUBSCRIBE acknowledgement arrives; returns false when the ack is a
-        // stray (we are already confirmed on a different, connected server) and the caller should
-        // remove the server-side registration it represents.
+        /// <summary>
+        /// Whether this subscription names an endpoint, connected there or not.
+        /// </summary>
+        /// <remarks>
+        /// Deliberately distinct from <see cref="IsConnectedTo"/>, which asks whether the subscription is
+        /// <i>live</i> there and answers out of the connection. Retiring a server this names would abandon
+        /// the subscription either way: one whose server is momentarily disconnected still intends to live
+        /// on it, and a socket that has not been dialled yet has no connected state to report at all.
+        /// </remarks>
+        internal abstract bool NamesEndpoint(EndPoint endpoint);
+
+        internal abstract void AddEndpoint(ServerEndPoint server);
+
+        /// <summary>
+        /// Record a server that has just acknowledged a subscribe, unless that would leave a registration stranded.
+        /// </summary>
+        /// <param name="server">The server that acknowledged.</param>
+        /// <returns><see langword="false"/> when the acknowledgement is a stray: the subscription is already live on a
+        /// different server, so the caller must unsubscribe it from <paramref name="server"/>.</returns>
+        /// <remarks>
+        /// Overlapping restores (a reconnect and a reconfigure, both during a failover) are mostly kept apart by
+        /// <see cref="HasSendInFlight"/>, but that is bounded by time, so an attempt that outlives it - or a user
+        /// subscribe, which does not defer to it - can be acknowledged by a second server after the first. Recording
+        /// that one would forget the first registration while it stays live on its server, and every message would
+        /// then be delivered twice until that connection happened to drop (issue #3336).
+        /// </remarks>
         internal abstract bool TryAdoptEndpoint(ServerEndPoint server);
 
         // conditional clear
         internal abstract bool TryRemoveEndpoint(ServerEndPoint expected);
 
-        // records an endpoint on a retired subscription when an unsubscribe error/timeout is observed
-        // for an endpoint whose subscribe ack may have been dropped (e.g. timed-out subscribe)
+        /// <summary>Record a server a retired subscription may still be registered on, see <see cref="OnUnsubscribeIncomplete"/>.</summary>
+        /// <param name="server">The server.</param>
         internal abstract void RecordRetiringEndpoint(ServerEndPoint server);
 
-        // returns true once if an unsubscribe was already queued behind an in-flight subscribe on server,
-        // so the subscribe ack path can skip sending a duplicate unsubscribe
+        /// <summary>
+        /// Once, true if an unsubscribe was already queued behind an in-flight subscribe on <paramref name="server"/>,
+        /// so that the subscribe's acknowledgement need not send another.
+        /// </summary>
+        /// <param name="server">The server the subscribe was sent to.</param>
         internal virtual bool TryConsumePendingUnsubscribe(ServerEndPoint server) => false;
 
-        internal abstract void RemoveDisconnectedEndpoints();
-
         /// <summary>
-        /// Retries the subscribe if this subscription is still wanted but has no server, on a server whose subscription
-        /// connection is up; see <see cref="ConnectionMultiplexer.RetryFailedSubscriptions"/>.
+        /// Whether this (active) subscription is known not to want <paramref name="server"/>: a single-node one live on
+        /// a different server, or a multi-node one whose filter excludes it. A retiring subscription for the same channel
+        /// can then unsubscribe <paramref name="server"/> without disturbing this one.
         /// </summary>
-        internal abstract void RetryFailedSubscribe(RedisSubscriber subscriber, in RedisChannel channel);
-
-        // a subscribe nobody awaits: record a failure, so that the heartbeat retries it
-        private protected static void ObserveSubscribeFault(Task task, ConnectionMultiplexer multiplexer)
-        {
-            if (task.Status is TaskStatus.RanToCompletion) return;
-            _ = task.ContinueWith(
-                static (t, state) => ((ConnectionMultiplexer)state!).OnSubscribeAttemptFailed(t.Exception),
-                multiplexer,
-                CancellationToken.None,
-                TaskContinuationOptions.NotOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
-        }
-
-        /// <summary>
-        /// Whether this active subscription is known not to want <paramref name="server"/> (e.g. a single-node
-        /// subscription already confirmed on a different live server, or a multi-node subscription whose server
-        /// filter excludes <paramref name="server"/>). Used to decide whether a retiring subscription for the same
-        /// channel can safely unsubscribe <paramref name="server"/> without disturbing this subscription.
-        /// </summary>
+        /// <param name="server">The server.</param>
         internal abstract bool DoesNotWantServer(ServerEndPoint server);
 
         /// <summary>
-        /// Drives retirement for any server endpoints still recorded on this retired subscription.
+        /// Retry the subscribe, if this subscription is still wanted but has no server, on a server whose subscription
+        /// connection is up; see <see cref="ConnectionMultiplexer.RetryFailedSubscriptions"/>.
         /// </summary>
-        /// <returns><see langword="true"/> if any connected endpoints remain; <see langword="false"/> if retirement is complete.</returns>
+        /// <param name="subscriber">Sends it.</param>
+        /// <param name="channel">The channel or pattern.</param>
+        internal abstract void RetryFailedSubscribe(RedisSubscriber subscriber, in RedisChannel channel);
+
+        /// <summary>Whether <paramref name="server"/>'s subscription connection is up, as the core sees it.</summary>
+        /// <param name="server">The server.</param>
+        private protected static bool IsSubscriptionUp(ServerEndPoint server)
+            => server.Multiplexer.Connections.IsSubscriptionConnected(server.EndPoint);
+
+        /// <summary>Re-issue the unsubscribe for every server this retired subscription may still be registered on.</summary>
+        /// <param name="multiplexer">Sends them.</param>
+        /// <param name="channel">The channel or pattern.</param>
+        /// <returns><see langword="true"/> while any such server remains connected; <see langword="false"/> once retirement is complete.</returns>
         internal abstract bool UnsubscribeRetiring(ConnectionMultiplexer multiplexer, in RedisChannel channel);
+
+        internal abstract void RemoveDisconnectedEndpoints();
 
         // returns the number of changes required
         internal abstract int EnsureSubscribedToServer(
@@ -160,100 +255,486 @@ public partial class ConnectionMultiplexer
 
         internal abstract ServerEndPoint? GetAnyCurrentServer();
 
-        internal void ObserveUnsubscribeFault(Task task, ConnectionMultiplexer multiplexer, in RedisChannel channel, ServerEndPoint server)
-        {
-            if (task.Status is TaskStatus.RanToCompletion) return;
-
-            var observedChannel = channel;
-            _ = task.ContinueWith(
-                t =>
-                {
-                    _ = t.Exception;
-                    if (server.IsSubscriberConnected)
-                    {
-                        RecordRetiringEndpoint(server);
-                        MarkUnsubscribeRetryNeeded();
-                        multiplexer.TrackRetiringSubscription(this, observedChannel);
-                    }
-                },
-                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
-        }
-
         public Subscription(CommandFlags flags)
         {
             Flags = flags;
-            Processor = new ResultProcessor.TrackSubscriptionsProcessor(this);
         }
 
-        /// <summary>
-        /// Gets the configured (P)SUBSCRIBE or (P)UNSUBSCRIBE <see cref="Message"/> for an action.
-        /// </summary>
-        internal Message GetSubscriptionMessage(
-            in RedisChannel channel,
-            SubscriptionAction action,
-            CommandFlags flags,
-            bool internalCall,
-            bool stripFireAndForget = false)
+        /// <summary>The server a subscription command for this channel goes to - the route the v3 message took.</summary>
+        /// <remarks>
+        /// <b>The same three inputs v3's <c>Select(Message)</c> read</b>, without building a message to read them
+        /// from: the subscribe/unsubscribe command for the channel's kind, a slot only for a KEY-ROUTED channel (a
+        /// plain channel is not slot-bound, and hashing it anyway would pin it to an arbitrary node), and this
+        /// subscription's primary/replica preference.
+        /// </remarks>
+        internal ServerEndPoint? SelectServer(ConnectionMultiplexer multiplexer, in RedisChannel channel, SubscriptionAction action, CommandFlags flags)
         {
-            const RedisChannel.RedisChannelOptions OPTIONS_MASK = ~(
-                RedisChannel.RedisChannelOptions.KeyRouted | RedisChannel.RedisChannelOptions.IgnoreChannelPrefix);
-            var command =
-                action switch // note that the Routed flag doesn't impact the message here - just the routing
-                {
-                    SubscriptionAction.Subscribe => (channel.Options & OPTIONS_MASK) switch
-                    {
-                        RedisChannel.RedisChannelOptions.None => RedisCommand.SUBSCRIBE,
-                        RedisChannel.RedisChannelOptions.MultiNode => RedisCommand.SUBSCRIBE,
-                        RedisChannel.RedisChannelOptions.Pattern => RedisCommand.PSUBSCRIBE,
-                        RedisChannel.RedisChannelOptions.Pattern | RedisChannel.RedisChannelOptions.MultiNode =>
-                            RedisCommand.PSUBSCRIBE,
-                        RedisChannel.RedisChannelOptions.Sharded => RedisCommand.SSUBSCRIBE,
-                        _ => Unknown(action, channel.Options),
-                    },
-                    SubscriptionAction.Unsubscribe => (channel.Options & OPTIONS_MASK) switch
-                    {
-                        RedisChannel.RedisChannelOptions.None => RedisCommand.UNSUBSCRIBE,
-                        RedisChannel.RedisChannelOptions.MultiNode => RedisCommand.UNSUBSCRIBE,
-                        RedisChannel.RedisChannelOptions.Pattern => RedisCommand.PUNSUBSCRIBE,
-                        RedisChannel.RedisChannelOptions.Pattern | RedisChannel.RedisChannelOptions.MultiNode =>
-                            RedisCommand.PUNSUBSCRIBE,
-                        RedisChannel.RedisChannelOptions.Sharded => RedisCommand.SUNSUBSCRIBE,
-                        _ => Unknown(action, channel.Options),
-                    },
-                    _ => Unknown(action, channel.Options),
-                };
-
-            // Preserve the original role preference when resubscribing after a reconnect.
-            var effectiveFlags = Flags | flags;
-            if (action == SubscriptionAction.Unsubscribe)
-            {
-                // Only the connection that owns the subscription can remove it.
-                // Clear role flags so a role change can't cause the client to reject unsubscribe.
-                effectiveFlags = Message.SetPrimaryReplicaFlags(effectiveFlags, CommandFlags.None);
-            }
-
-            if (stripFireAndForget)
-            {
-                // a fire-and-forget message has no result box, so nothing observes its completion;
-                // the subscribe-claim logic needs that signal (ack, error reply, connection failure
-                // or timeout) to release a pending claim, so the message itself must not be
-                // fire-and-forget even when the caller is (the caller then simply doesn't await it)
-                effectiveFlags &= ~CommandFlags.FireAndForget;
-            }
-
-            var msg = Message.Create(-1, effectiveFlags, command, channel);
-            msg.SetForSubscriptionBridge();
-            if (internalCall)
-            {
-                msg.SetInternalCall();
-            }
-
-            return msg;
+            var strategy = multiplexer.ServerSelectionStrategy;
+            var slot = channel.IsKeyRouted && strategy.ServerType is ServerType.Cluster or ServerType.Twemproxy
+                ? strategy.HashSlot(channel)
+                : ServerSelectionStrategy.NoSlot;
+            return strategy.Select(slot, PubSub.SubscribeCommand(channel, action == SubscriptionAction.Subscribe), Flags | flags, allowDisconnected: false);
         }
 
         private RedisCommand Unknown(SubscriptionAction action, RedisChannel.RedisChannelOptions options)
             => throw new ArgumentException(
                 $"Unable to determine pub/sub operation for '{action}' against '{options}'");
+
+        /// <summary>Whether the core's connection is the one holding this subscription.</summary>
+        /// <remarks>
+        /// <para>
+        /// <b>Whether a subscription is live is a question about ONE connection</b>, and while v3's core
+        /// coexisted with this one the two gave different answers: <see cref="ServerEndPoint.IsSubscriberConnected"/>
+        /// described the bridge's socket, <c>RespConnectionManager.IsSubscriptionConnected</c> the core's. Ask the
+        /// wrong one and a subscription reads as live because a connection it is not on happens to be up -
+        /// after which nothing ever re-subscribes it, which is a silently dead subscription rather than an
+        /// error.
+        /// </para>
+        /// <para>
+        /// Recorded by whoever actually sent the (un)subscribe. It was cleared again when a v3 bridge
+        /// established one, because a subscription could MOVE between cores; nothing clears it now, so it
+        /// reads as "something has subscribed this". See design notes D2.5.
+        /// </para>
+        /// </remarks>
+        private volatile bool _subscribed;
+
+        /// <summary>Where the core has a subscribe in flight; null when none is.</summary>
+        /// <remarks>
+        /// <para>
+        /// <b>Separate from the placed endpoint, because "we are carrying this" and "the server has
+        /// confirmed it" are different questions and conflating them loses subscriptions.</b> The ping
+        /// gate wants the first - a fire-and-forget subscribe is flushed by a ping that has to go on the
+        /// socket the subscribe went out on, and that is true from the moment it is written. But
+        /// <c>IsConnectedAny</c> wants the second: answer it optimistically and a later
+        /// <c>EnsureSubscribedToServer</c> skips as "already subscribed", so a subscribe that never landed
+        /// is never retried. `Resp3HandshakeTests` reads that as a publish finding no subscribers at all.
+        /// </para>
+        /// <para>
+        /// So the endpoint is still recorded on CONFIRMATION, and this is what the ping asks about in the
+        /// window before it.
+        /// </para>
+        /// </remarks>
+        private volatile ServerEndPoint? _sendingVia;
+
+        /// <summary>The server an unanswered subscribe was written to, or null when none is in flight.</summary>
+        private protected ServerEndPoint? SendingVia => _sendingVia;
+
+        /// <summary>Record that the core holds this subscription, on a server it has already placed it on.</summary>
+        /// <param name="server">The server carrying it.</param>
+        /// <remarks>
+        /// <b>For a caller that places a subscription itself.</b> Ownership is otherwise only
+        /// ever set by <see cref="SendAsync"/>, which is right for every production path - but a
+        /// caller that places a subscription on the core's connection ITSELF then has no way to say so,
+        /// and the registry's answer to "is this live?" asks the wrong question. The heartbeat reads that
+        /// as a subscription nobody is connected for and helpfully subscribes it again, which the server
+        /// reports as two subscribers to one channel.
+        /// </remarks>
+        internal void OnSubscribed(ServerEndPoint server)
+        {
+            _subscribed = true;
+            AddEndpoint(server);
+        }
+
+        /// <summary>Whether this subscription is live on a server, asked of whoever holds it.</summary>
+        /// <param name="server">The server, or null when none is recorded.</param>
+        /// <remarks><inheritdoc cref="_subscribed" path="/remarks/para[1]"/></remarks>
+        internal bool IsLiveOn(ServerEndPoint? server)
+        {
+            if (server is null) return false;
+
+            return _subscribed
+                ? server.Multiplexer.Connections.IsSubscriptionConnected(server.EndPoint)
+                : server.IsSubscriberConnected;
+        }
+
+        /// <summary>Whether this subscription is held by the core on one endpoint.</summary>
+        /// <param name="endpoint">The endpoint.</param>
+        /// <remarks>
+        /// Asked by the subscriber's <c>Ping</c>, which needs the connection that holds THIS CLIENT's
+        /// subscriptions rather than merely a subscription-shaped one: its fallback probe is to
+        /// unsubscribe from something nobody subscribed to, which is only a round trip where a
+        /// subscription exists.
+        /// </remarks>
+        internal bool IsHeldOn(EndPoint endpoint)
+            => _subscribed && (NamesEndpoint(endpoint) || Equals(_sendingVia?.EndPoint, endpoint));
+
+        /// <summary>Whether the core owns this subscription, wherever it is or is not currently placed.</summary>
+        /// <remarks>
+        /// <b>Ownership, not placement, and the difference is the whole use.</b>
+        /// <see cref="IsHeldOn"/> asks where a subscription IS, which is what the subscriber's
+        /// ping needs; it necessarily answers no once the socket it named has died, because the record is
+        /// dropped with the socket. Deciding whether to dial a replacement is exactly the case where the
+        /// record has just been dropped, so asking the placement question there always answers no and
+        /// nothing is ever dialled.
+        /// </remarks>
+        internal bool IsSubscribed => _subscribed;
+
+        /// <summary>Whether a (un)subscribe for this subscription is on the wire right now.</summary>
+        /// <remarks>
+        /// <b>"Not live yet" and "nobody is doing anything about it" are different, and conflating them
+        /// multiplies subscriptions.</b> The endpoint is recorded only on confirmation - deliberately, so
+        /// that an unlanded subscribe stays retryable - which leaves a window where `IsConnectedAny` says
+        /// no while a subscribe is already in flight. Every `EnsureSubscribedToServer` arriving in that
+        /// window starts ANOTHER one, and for an unrouted channel `SelectServer` spreads them across
+        /// nodes, so the client ends up subscribed on several at once. In a cluster a non-sharded
+        /// `PUBLISH` is broadcast to every node, so each of those delivers: ten publishes, twenty
+        /// deliveries, and the publishing node still reporting one subscriber -
+        /// `ClusterTests.ClusterPubSub(withKeyPrefix: true)`. The core's establish-time re-subscribe
+        /// feeds the same loop, which is how it reached three nodes rather than two.
+        /// <para>
+        /// <b>And BOUNDED, because "in flight" has to end.</b> A send to a node that has stopped accepting
+        /// writes never completes, so the endpoint it recorded is never cleared, so this answered yes for
+        /// ever and the ensure that would have re-aimed the subscription at a reachable sibling returned
+        /// "nothing to do" every time - leaving the channel pinned to a node that had gone away.
+        /// <c>RetirementUnderMaintenanceTests.ARefusingNodeAccumulatesOnlyOurOwnTrafficAndIsRetired</c>
+        /// measures exactly that.
+        /// </para>
+        /// <para>
+        /// Bounded by TIME rather than by asking whether the connection is live, which was tried and is
+        /// wrong: a subscription socket that is still dialling is not live either, so liveness cannot tell
+        /// "not up yet" from "never coming" - and treating the first as abandoned reopens the duplication
+        /// window above. <c>ClusterShardedTests.SubscribeToWrongServerAsync</c> catches that immediately,
+        /// as a subscription re-aimed away from the server the caller explicitly chose.
+        /// </para>
+        /// </remarks>
+        internal bool HasSendInFlight
+        {
+            get
+            {
+                if (_sendingVia is not { } via) return false;
+
+                var timeout = via.Multiplexer.TimeoutMilliseconds;
+                return unchecked(Environment.TickCount - Volatile.Read(ref _sendingSince)) < timeout;
+            }
+        }
+
+        /// <summary>When the in-flight send was written, as a tick count.</summary>
+        /// <remarks><inheritdoc cref="HasSendInFlight" path="/remarks/para[2]"/></remarks>
+        private int _sendingSince;
+
+        /// <summary>
+        /// Send one (un)subscribe through the core and record what it did; a completed task when there is
+        /// no server to send it to.
+        /// </summary>
+        /// <param name="subscriber">Owns the multiplexer, and so the core.</param>
+        /// <param name="channel">The channel or pattern.</param>
+        /// <param name="action">Whether this subscribes or unsubscribes.</param>
+        /// <param name="flags">The caller's flags.</param>
+        /// <param name="server">The server to send to.</param>
+        /// <remarks>
+        /// <para>
+        /// <b>There used to be declines, each one a lesson from a failing test rather than caution</b>,
+        /// handing the command back to the v3 path. A channel that can be REDIRECTED was one: a sharded or
+        /// key-routed subscribe sent to the wrong node answers <c>-MOVED</c> and then lives on the node it
+        /// was redirected TO, so the server chosen before the send is the wrong answer - which is why the
+        /// settle below re-resolves a sharded subscribe rather than recording the server it aimed at
+        /// (<c>ClusterShardedTests.SubscribeToWrongServerAsync</c>). No server selected is "nothing to do
+        /// yet" rather than "not ours": falling through there let the BRIDGE subscribe and then the core
+        /// subscribe as well, which the server reports as two subscribers and which delivers everything
+        /// twice (<c>Resp3HandshakeTests</c>, as <c>PUBLISH => :2</c>).
+        /// </para>
+        /// <para>
+        /// A third - a subscription that would SHARE the ordinary connection - and what it cost to retire
+        /// it is written out at the point it used to sit.
+        /// </para>
+        /// <para>
+        /// <b>The bookkeeping is the caller's rather than inferred from the reply.</b> The v3 path read the
+        /// server off the connection its confirmation arrived on; here the server was chosen before the
+        /// send, so it is simply known - except where a redirect can move it, which is re-resolved on
+        /// settling rather than guessed at.
+        /// </para>
+        /// </remarks>
+        internal Task SendAsync(
+            RedisSubscriber subscriber,
+            in RedisChannel channel,
+            SubscriptionAction action,
+            CommandFlags flags,
+            ServerEndPoint? server)
+        {
+            // refused before the no-server shortcut: "you have turned SUBSCRIBE off" is an answer the
+            // caller gets now, not one that waits for a server, and a subscribe that quietly succeeded
+            // against a disabled command would register a handler nothing can ever feed
+            var command = PubSub.SubscribeCommand(channel, action == SubscriptionAction.Subscribe);
+            subscriber.multiplexer.CommandMap.AssertAvailable(command);
+
+            if (server is null) return Task.CompletedTask;
+
+            // copied out of the `in` parameter, because the local function below cannot capture one
+            var target = channel;
+
+            // No decline for a subscription that would SHARE the ordinary connection: the core takes every
+            // shape. Four pieces make that safe, and each was needed - see design notes D2.5.
+            //
+            //  - the socket is chosen at COMPOSE time from the negotiated protocol, so a known-RESP2
+            //    endpoint gets one of its own and a known-RESP3 one shares, both correctly;
+            //  - a send composed before the protocol was known and written after it settled otherwise is
+            //    moved at the WRITE, by RespEndpointExecutor.RerouteSubscription - issue #3154's window;
+            //  - a connection that establishes BELOW the expected protocol dials its subscription socket
+            //    immediately, so the re-place that follows does not have to dial first and lose the race
+            //    against whatever the caller does next;
+            //  - and the records naming the replaced socket are dropped before that re-place, because a
+            //    fresh socket carries nothing and a record naming it otherwise reads as "already
+            //    subscribed" and suppresses the re-ensure entirely.
+            return Send();
+
+            Task Send()
+            {
+                var context = new RedisPubSub(subscriber.multiplexer.Connections.SubscriptionContext(server.EndPoint));
+
+                // Recorded at SEND time for a subscribe, not on completion, and that is the
+                // fire-and-forget case taken seriously rather than an optimisation: a caller who declines
+                // the outcome then immediately pings the subscriber to flush it, and the ping has to find
+                // the subscription held or it goes out on a socket that does not carry it and flushes
+                // nothing - PubSubTests.TestBasicPubSubFireAndForget. Where it turns out wrong, the next
+                // EnsureSubscriptions corrects it, because IsLiveOn then answers false.
+                if (action == SubscriptionAction.Subscribe)
+                {
+                    // ownership now, so a fire-and-forget caller's flush finds the right socket; the
+                    // ENDPOINT only on confirmation, so nothing reads this as "already subscribed"
+                    _subscribed = true;
+                    Volatile.Write(ref _sendingSince, Environment.TickCount);
+                    _sendingVia = server;
+
+                    // Never sent as fire-and-forget either, for the same reason as the unsubscribe below: fire-and-forget
+                    // completes when written, so a declined subscribe (the restore after a reconnect is one) would go
+                    // unseen, and nothing would retry it. A caller who declined the outcome still does not wait.
+                    var subscribeFlags = Flags | flags;
+                    var placing = Settle(
+                        context.SubscribeAsync(target, subscribeFlags & ~CommandFlags.FireAndForget),
+                        this,
+                        server,
+                        place: true,
+                        subscriber: subscriber,
+                        placed: target,
+                        command: command,
+                        flags: subscribeFlags);
+                    if ((subscribeFlags & CommandFlags.FireAndForget) == 0) return placing;
+
+                    _ = placing.ObserveErrors();
+                    return Task.CompletedTask;
+                }
+
+                // Never sent as fire-and-forget, even when the caller asked for that: a declined unsubscribe leaves
+                // the server registered, and only an observed reply can say so (see OnUnsubscribeIncomplete). A caller
+                // who declined the outcome still does not wait for it.
+                var unsubscribeFlags = Flags | flags;
+                var settled = SettleUnsubscribe(
+                    context.UnsubscribeAsync(target, unsubscribeFlags & ~CommandFlags.FireAndForget),
+                    this,
+                    server,
+                    subscriber,
+                    target);
+                if ((unsubscribeFlags & CommandFlags.FireAndForget) == 0) return settled;
+
+                _ = settled.ObserveErrors();
+                return Task.CompletedTask;
+            }
+
+            static async Task SettleUnsubscribe(
+                ValueTask<long> pending,
+                Subscription self,
+                ServerEndPoint server,
+                RedisSubscriber subscriber,
+                RedisChannel channel)
+            {
+                var multiplexer = subscriber.multiplexer;
+                try
+                {
+                    await pending.ConfigureAwait(false);
+                }
+                catch
+                {
+                    self.OnUnsubscribeIncomplete(multiplexer, channel, server);
+                    throw;
+                }
+
+                self.TryRemoveEndpoint(server);
+                if (self.IsRetired && !self.IsConnectedAny()) multiplexer.UntrackRetiringSubscription(self);
+
+                // Self-correcting: an older, retired subscription's UNSUBSCRIBE that lands on a server after a newer
+                // subscription for the same channel was restored onto that server has just dropped the channel there,
+                // while the newer one still believes it is subscribed. Forget the server and subscribe it again, rather
+                // than lose its messages silently.
+                if (multiplexer.TryGetSubscription(channel, out var active)
+                    && !ReferenceEquals(active, self)
+                    && !active.IsRetired
+                    && active.TryRemoveEndpoint(server))
+                {
+                    _ = active.EnsureSubscribedToServerAsync(subscriber, channel, CommandFlags.None, internalCall: true).ObserveErrors();
+                }
+            }
+
+            static async Task Settle(
+                ValueTask<long> pending,
+                Subscription? self = null,
+                ServerEndPoint? server = null,
+                bool place = false,
+                RedisSubscriber? subscriber = null,
+                RedisChannel placed = default,
+                RedisCommand command = default,
+                CommandFlags flags = default)
+            {
+                Exception? fault = null;
+                try
+                {
+                    await pending.ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    fault = ex;
+                }
+                finally
+                {
+                    if (place && self is not null) self._sendingVia = null;
+                }
+
+                if (fault is not null)
+                {
+                    if (place && self is not null && server is not null && subscriber is not null)
+                    {
+                        self.OnSubscribeFailed(subscriber, placed, server, fault);
+                    }
+
+                    ExceptionDispatchInfo.Capture(fault).Throw();
+                }
+
+                if (place && self is not null) Volatile.Write(ref self._restoreOwed, 0);
+
+                if (self is null || server is null) return;
+
+                if (!place)
+                {
+                    self.TryRemoveEndpoint(server);
+                    return;
+                }
+
+                // WHERE IT ENDED UP, which is not always where it was aimed: a SHARDED subscribe sent to
+                // the wrong node answers -MOVED, and following that both moves the subscription and
+                // teaches the core where the slot went. So the slot's owner afterwards is the answer,
+                // and the endpoint is re-resolved rather than assumed.
+                //
+                // SSUBSCRIBE and nothing else, which is the distinction that matters rather than
+                // "key-routed": a key-routed channel has a slot, so the slot's owner can always be
+                // computed - but a plain SUBSCRIBE is not routed by it and never answers -MOVED, so the
+                // subscription really is on whichever node it was sent to, however wrong that node looks.
+                // `ClusterShardedTests.SubscribeToWrongServerAsync(sharded: false)` is built to say so:
+                // it subscribes a key-routed channel VIA A DELIBERATELY WRONG server and requires it to
+                // still be there afterwards. Re-resolving on the slot reports the node it should have
+                // gone to and loses track of the one holding it.
+                if (command is RedisCommand.SSUBSCRIBE
+                    && subscriber is not null
+                    && subscriber.multiplexer.Connections.EndpointForChannel(placed, command, flags) is { } landed
+                    && !Equals(landed, server.EndPoint))
+                {
+                    // ...unless the slot's new owner is a node we know we cannot reach, in which case
+                    // NOTHING is recorded. The re-resolution reads the slot map, and a -MOVED updates that
+                    // map whether or not the resend it caused ever landed - so a redirect pointing at a
+                    // node that has gone away would otherwise record the subscription as living there,
+                    // which is the one answer that is certainly wrong: it is not on the server we aimed at
+                    // (that node redirected us away) and it is not on the one we were sent to (that node
+                    // cannot be written to). Unplaced is the truth, and it is also what lets the next
+                    // `EnsureSubscribedToServer` try again.
+                    // `RetirementUnderMaintenanceTests.ARefusingNodeAccumulatesOnlyOurOwnTrafficAndIsRetired`
+                    // measures exactly this, as a channel still subscribed on the black-holed node.
+                    if (subscriber.multiplexer.Connections.IsKnownDown(landed)) return;
+
+                    if (subscriber.multiplexer.GetServerEndPoint(landed, ServerProvenance.Configured, activate: false)
+                        is { } moved)
+                    {
+                        Adopt(self, moved, subscriber, placed);
+                        return;
+                    }
+                }
+
+                Adopt(self, server, subscriber, placed);
+            }
+
+            // An acknowledgement nothing wants (see TryAdoptEndpoint) is unsubscribed from the server that sent it, and
+            // only that server, as a retirement the multiplexer tracks, so that a declined unsubscribe is retried.
+            static void Adopt(Subscription self, ServerEndPoint server, RedisSubscriber? subscriber, in RedisChannel placed)
+            {
+                if (self.TryAdoptEndpoint(server) || subscriber is null) return;
+
+                var multiplexer = subscriber.multiplexer;
+                Subscription retiring;
+                if (self.IsRetired)
+                {
+                    // unsubscribed while this subscribe was in flight; nothing more to do if that unsubscribe went out
+                    // behind it, on the same connection (its own reply drives any retry)
+                    if (self.TryConsumePendingUnsubscribe(server)) return;
+                    retiring = self;
+                }
+                else
+                {
+                    // a stray for a subscription live elsewhere: the subscription's own record is left alone, since
+                    // it names the server that is live
+                    retiring = ForStray(server);
+                }
+
+                multiplexer.TrackRetiringSubscription(retiring, placed);
+                multiplexer.TryUnsubscribeRetiringServer(retiring, placed, server);
+            }
+        }
+
+        /// <summary>Block for a send, unless the caller declined the outcome.</summary>
+        /// <param name="subscriber">Supplies the timeout.</param>
+        /// <param name="sent">The send.</param>
+        /// <param name="flags">The caller's flags.</param>
+        /// <remarks>
+        /// <b>Fire-and-forget must not block here, and that is a deadlock rather than a slowdown.</b>
+        /// <c>EnsureSubscriptions</c> is called fire-and-forget from paths that are themselves reading
+        /// replies - in v3 a <c>SetResultCore</c>, which said so where it called it; now a connection's
+        /// establish path - so a synchronous wait on that path waits for a reply
+        /// that cannot be read until the reader it is blocking returns. The send has already been issued
+        /// by the time this is reached.
+        /// </remarks>
+        private protected static void WaitUnlessDeclined(RedisSubscriber subscriber, Task sent, CommandFlags flags)
+        {
+            if ((flags & CommandFlags.FireAndForget) != 0) return;
+
+            try
+            {
+                sent.Wait(subscriber.multiplexer.TimeoutMilliseconds);
+            }
+            catch (AggregateException ex) when (ex.InnerExceptions.Count == 1)
+            {
+                // the server's own answer (a declined unsubscribe is a RedisServerException), as an awaited send would
+                // surface it, rather than wrapped by the synchronous wait
+                ExceptionDispatchInfo.Capture(ex.InnerExceptions[0]).Throw();
+            }
+        }
+
+        /// <summary>Await a send and answer true, for the callers that promise a bool.</summary>
+        /// <param name="sent">The send.</param>
+        private protected static async Task<bool> AsTrue(Task sent)
+        {
+            await sent.ForAwait();
+            return true;
+        }
+
+        /// <summary>As <see cref="AsTrue(Task)"/>, for a task that must carry the caller's async state.</summary>
+        /// <param name="sent">The send.</param>
+        /// <param name="asyncState">The subscriber's async state, surfaced as <see cref="Task.AsyncState"/>.</param>
+        private protected static Task<bool> AsTrue(Task sent, object? asyncState)
+        {
+            if (asyncState is null) return AsTrue(sent);
+            if (sent.Status == TaskStatus.RanToCompletion) return CompletedTask<bool>.FromResult(true, asyncState);
+
+            var result = new TaskCompletionSource<bool>(asyncState, TaskCreationOptions.RunContinuationsAsynchronously);
+            sent.ContinueWith(
+                static (t, state) =>
+                {
+                    var result = (TaskCompletionSource<bool>)state!;
+                    if (t.IsFaulted) result.TrySetException(t.Exception!.InnerExceptions);
+                    else if (t.IsCanceled) result.TrySetCanceled();
+                    else result.TrySetResult(true);
+                },
+                result,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            return result.Task;
+        }
 
         public void Add(Action<RedisChannel, RedisValue>? handler, ChannelMessageQueue? queue)
         {
@@ -329,90 +810,137 @@ public partial class ConnectionMultiplexer
     // used for most subscriptions; routed to a single node
     internal sealed class SingleNodeSubscription(CommandFlags flags) : Subscription(flags)
     {
-        internal override bool IsConnectedAny() => _currentServer is { IsSubscriberConnected: true };
+        internal override bool IsConnectedAny() => IsLiveOn(_currentServer);
 
         internal override int GetConnectionCount() => IsConnectedAny() ? 1 : 0;
 
         internal override bool IsConnectedTo(EndPoint endpoint)
         {
             var server = _currentServer;
-            return server is { IsSubscriberConnected: true } && server.EndPoint == endpoint;
+            return server is not null && server.EndPoint == endpoint && IsLiveOn(server);
         }
+
+        internal override void AddEndpoint(ServerEndPoint server) => _currentServer = server;
 
         internal override bool TryAdoptEndpoint(ServerEndPoint server)
         {
-            bool retired = IsRetired;
-            bool adopted;
-            var current = Volatile.Read(ref _currentServer);
+            // retired while the subscribe was in flight: nothing wants this registration, but record it, so that
+            // retiring it knows where it is
+            if (IsRetired)
+            {
+                // ...unless an unsubscribe already went out to it, behind this subscribe: that one's own reply settles
+                // it, and recording the server here, after that reply may already have cleared it, would leave it named
+                if (Volatile.Read(ref _pendingUnsubscribeVia) != server) RecordRetiringEndpoint(server);
+                return false;
+            }
+
             while (true)
             {
-                if (current is { IsSubscriberConnected: true } && current != server)
-                {
-                    // already confirmed on a different live server; the incoming ack is a stray
-                    // from an overlapping restore, and should be unsubscribed by the caller
-                    adopted = false;
-                    break;
-                }
-
-                var seen = Interlocked.CompareExchange(ref _currentServer, server, current);
-                if (seen == current)
-                {
-                    adopted = !retired;
-                    break;
-                }
-
-                current = seen;
+                var current = Volatile.Read(ref _currentServer);
+                if (current is not null && current != server && IsLiveOn(current)) return false;
+                if (Interlocked.CompareExchange(ref _currentServer, server, current) == current) break;
             }
 
-            // an ack from the pending claim's server resolves that claim whether or not we adopted
-            // it - but it must be released only *after* the adoption is visible; released first, a
-            // competing restore could claim and observe the pre-adoption state (no live server),
-            // then wipe the newly-confirmed server and subscribe elsewhere
-            var pending = Volatile.Read(ref _pending);
-            if (pending is not null && pending.Server == server)
-            {
-                Interlocked.CompareExchange(ref _pending, null, pending);
-            }
-
-            // Re-check IsRetired after publishing _currentServer (ordered via the Interlocked fence
-            // above against MarkRetired's Interlocked.Exchange + UnsubscribeFromServer's Volatile.Read):
-            // if retirement won the race and saw _currentServer == null, we must report false here so
-            // the caller cleans up this registration.
-            return adopted && !IsRetired;
-        }
-
-        internal override bool TryRemoveEndpoint(ServerEndPoint expected)
-        {
-            return Interlocked.CompareExchange(ref _currentServer, null, expected) == expected;
+            // Re-checked after publishing the server: if retirement won the race and found no server to unsubscribe,
+            // this has to report the registration as unwanted, so that the caller cleans it up.
+            return !IsRetired;
         }
 
         internal override void RecordRetiringEndpoint(ServerEndPoint server)
         {
             var current = Volatile.Read(ref _currentServer);
-            if (current is null || !current.IsSubscriberConnected)
-            {
-                Interlocked.CompareExchange(ref _currentServer, server, current);
-            }
+            if (!IsLiveOn(current)) Interlocked.CompareExchange(ref _currentServer, server, current);
         }
 
         internal override bool DoesNotWantServer(ServerEndPoint server)
         {
             var current = Volatile.Read(ref _currentServer);
-            return current is { IsSubscriberConnected: true } && current != server;
+            return current is not null && current != server && IsLiveOn(current);
         }
 
         internal override bool UnsubscribeRetiring(ConnectionMultiplexer multiplexer, in RedisChannel channel)
         {
             RemoveDisconnectedEndpoints();
             var server = Volatile.Read(ref _currentServer);
-            if (server is not { IsSubscriberConnected: true }) return false;
+            if (!IsLiveOn(server)) return false;
 
-            multiplexer.TryUnsubscribeRetiringServer(this, channel, server);
+            multiplexer.TryUnsubscribeRetiringServer(this, channel, server!);
             return IsConnectedAny();
         }
 
+        internal override void RetryFailedSubscribe(RedisSubscriber subscriber, in RedisChannel channel)
+        {
+            if (IsRetired || IsConnectedAny()) return;
+
+            var multiplexer = subscriber.multiplexer;
+            var server = SelectServer(multiplexer, channel, SubscriptionAction.Subscribe, CommandFlags.None);
+            if (server is null || !IsSubscriptionUp(server))
+            {
+                // restored when that subscription connection reconnects; but if that server is never coming back, a
+                // later heartbeat may select one that is up
+                multiplexer.MarkSubscribeRetryOwed();
+                return;
+            }
+
+            // an internal restore: it defers to any attempt already in flight, and a failure is observed (and so retried
+            // at the next heartbeat) by the settle path
+            _ = EnsureSubscribedToServerAsync(subscriber, channel, CommandFlags.None, internalCall: true, server).ObserveErrors();
+        }
+
         internal override bool TryConsumePendingUnsubscribe(ServerEndPoint server)
-            => Interlocked.CompareExchange(ref _pendingUnsubscribeServer, null, server) == server;
+            => Interlocked.CompareExchange(ref _pendingUnsubscribeVia, null, server) == server;
+
+        /// <summary>
+        /// Unsubscribe, for a retired subscription: from its server, or - when its subscribe has not been acknowledged
+        /// yet - from the server that subscribe was written to, behind it on the same connection. Waiting for the
+        /// acknowledgement instead would return to the caller with the server still subscribed, and a subscribe that
+        /// times out never acknowledges at all.
+        /// </summary>
+        /// <param name="subscriber">The subscriber.</param>
+        /// <param name="channel">The channel.</param>
+        /// <param name="flags">The caller's flags.</param>
+        /// <param name="blocking">
+        /// Whether the caller is synchronous. One that is does not wait for an unsubscribe queued behind an in-flight
+        /// subscribe: that reply cannot arrive before the subscribe's, so the caller (<c>UnsubscribeAll</c> among them)
+        /// would block for the subscribe's whole wait, and then - depending on which of its own wait and the command's
+        /// timeout ran out first - either return or throw. Not waiting does not mean not observing: the unsubscribe is
+        /// still sent as an ordinary command, so a declined or timed-out one is retried. An async caller awaits it.
+        /// </param>
+        private Task SendRetiringUnsubscribe(RedisSubscriber subscriber, in RedisChannel channel, CommandFlags flags, bool blocking)
+        {
+            MarkRetired();
+            if (Volatile.Read(ref _currentServer) is { } server)
+            {
+                return SendAsync(subscriber, channel, SubscriptionAction.Unsubscribe, flags, server);
+            }
+
+            if (SendingVia is { } via)
+            {
+                Volatile.Write(ref _pendingUnsubscribeVia, via);
+                return SendAsync(subscriber, channel, SubscriptionAction.Unsubscribe, blocking ? flags | CommandFlags.FireAndForget : flags, via);
+            }
+
+            return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// Clear the recorded server if it is not live, and say whether one that is live remains; a compare-and-swap,
+        /// so that a live server recorded by a concurrent acknowledgement is never wiped.
+        /// </summary>
+        private bool ClearUnlessLive()
+        {
+            var server = Volatile.Read(ref _currentServer);
+            if (server is null) return false;
+            if (IsLiveOn(server)) return true;
+            Interlocked.CompareExchange(ref _currentServer, null, server);
+            return false;
+        }
+
+        internal override bool NamesEndpoint(EndPoint endpoint)
+            => Volatile.Read(ref _currentServer) is { } server && server.EndPoint == endpoint;
+
+        internal override bool TryRemoveEndpoint(ServerEndPoint expected)
+            => Interlocked.CompareExchange(ref _currentServer, null, expected) == expected;
 
         internal override bool UnsubscribeFromServer(
             RedisSubscriber subscriber,
@@ -420,45 +948,7 @@ public partial class ConnectionMultiplexer
             CommandFlags flags,
             bool internalCall)
         {
-            MarkRetired();
-            var server = Volatile.Read(ref _currentServer);
-            if (server is not null)
-            {
-                var message = GetSubscriptionMessage(channel, SubscriptionAction.Unsubscribe, flags, internalCall);
-                try
-                {
-                    return subscriber.multiplexer.ExecuteSyncImpl(message, Processor, server);
-                }
-                catch
-                {
-                    if (IsConnectedAny())
-                    {
-                        MarkUnsubscribeRetryNeeded();
-                        subscriber.multiplexer.TrackRetiringSubscription(this, channel);
-                    }
-
-                    throw;
-                }
-            }
-
-            // If a subscribe is still in flight on a server, queue a fire-and-forget unsubscribe behind it
-            // on that server. That way we neither block/time out the sync caller (e.g. UnsubscribeAll) nor
-            // rely solely on the subscribe's ack, which Message.ComputeResult drops if the subscribe times out.
-            if (Volatile.Read(ref _pending) is { Server: var pendingServer })
-            {
-                Volatile.Write(ref _pendingUnsubscribeServer, pendingServer);
-                var message = GetSubscriptionMessage(channel, SubscriptionAction.Unsubscribe, flags | CommandFlags.FireAndForget, internalCall);
-                try
-                {
-                    subscriber.multiplexer.ExecuteSyncImpl(message, Processor, pendingServer);
-                }
-                catch
-                {
-                    Interlocked.CompareExchange(ref _pendingUnsubscribeServer, null, pendingServer);
-                    throw;
-                }
-            }
-
+            WaitUnlessDeclined(subscriber, SendRetiringUnsubscribe(subscriber, channel, flags, blocking: true), flags);
             return true;
         }
 
@@ -469,48 +959,11 @@ public partial class ConnectionMultiplexer
             object? asyncState,
             bool internalCall)
         {
-            MarkRetired();
-            var server = Volatile.Read(ref _currentServer);
-            if (server is not null)
-            {
-                var message = GetSubscriptionMessage(channel, SubscriptionAction.Unsubscribe, flags, internalCall);
-                var task = subscriber.multiplexer.ExecuteAsyncImpl(message, Processor, asyncState, server);
-                ObserveUnsubscribeFault(task, subscriber.multiplexer, channel, server);
-                return task;
-            }
-
-            // If a subscribe is still in flight on a server, queue the unsubscribe behind it on that
-            // same server so an async caller awaits the unsubscribe rather than returning early while
-            // the subscribe is still pending. When the subscribe ack lands, TryAdoptEndpoint also sees
-            // IsRetired and drives retirement if this unsubscribe was declined or skipped.
-            if (Volatile.Read(ref _pending) is { Server: var pendingServer })
-            {
-                Volatile.Write(ref _pendingUnsubscribeServer, pendingServer);
-                var message = GetSubscriptionMessage(channel, SubscriptionAction.Unsubscribe, flags, internalCall);
-                try
-                {
-                    var task = subscriber.multiplexer.ExecuteAsyncImpl(message, Processor, asyncState, pendingServer);
-                    ObserveUnsubscribeFault(task, subscriber.multiplexer, channel, pendingServer);
-                    return task;
-                }
-                catch
-                {
-                    Interlocked.CompareExchange(ref _pendingUnsubscribeServer, null, pendingServer);
-                    throw;
-                }
-            }
-
-            return CompletedTask<bool>.FromResult(true, asyncState);
+            return AsTrue(SendRetiringUnsubscribe(subscriber, channel, flags, blocking: false), asyncState);
         }
 
         private ServerEndPoint? _currentServer;
-        private ServerEndPoint? _pendingUnsubscribeServer;
-
-        // an in-flight subscribe attempt; while one is pending, other restore attempts back off,
-        // so that overlapping restores (reconnect + reconfigure racing during a failover) cannot
-        // register the same subscription on two different servers (#3336)
-        private PendingClaim? _pending;
-
+        private ServerEndPoint? _pendingUnsubscribeVia;
         internal ServerEndPoint? GetCurrentServer() => Volatile.Read(ref _currentServer);
 
         internal override ServerEndPoint? GetAnyCurrentServer() => Volatile.Read(ref _currentServer);
@@ -520,16 +973,7 @@ public partial class ConnectionMultiplexer
         /// </summary>
         internal override void RemoveDisconnectedEndpoints()
         {
-            var server = _currentServer;
-            if (server is { IsSubscriberConnected: false })
-            {
-                _currentServer = null;
-            }
-
-            // note: a pending claim aimed at a server we are no longer connected to is deliberately
-            // left in place; it does not obstruct anything (TryClaim takes such a claim over), and
-            // clearing it here would discard any restore that deferred to it: its owner's Release
-            // would no longer match, so nothing would re-drive that restore
+            ClearUnlessLive();
         }
 
         internal override int EnsureSubscribedToServer(
@@ -540,214 +984,20 @@ public partial class ConnectionMultiplexer
         {
             if (IsRetired) return 0;
             RemoveIncorrectRouting(subscriber, in channel, flags, internalCall);
-            if (IsConnectedAny()) return 0;
+            // not live, so blank it out for eligible reconnection
+            if (ClearUnlessLive()) return 0;
 
-            var message = GetSubscriptionMessage(channel, SubscriptionAction.Subscribe, flags, internalCall, stripFireAndForget: true);
-            var selected = subscriber.multiplexer.SelectServer(message);
-            switch (BeginSubscribeAttempt(subscriber, channel, selected, internalCall, out var claim))
+            // An internal restore defers to an attempt already in flight, but still counts as a pending change. A
+            // user subscribe does not defer: it could not see that attempt fail, and must return only once its own
+            // subscribe is acknowledged (or throw); should both be acknowledged, TryAdoptEndpoint keeps one.
+            if (HasSendInFlight && internalCall)
             {
-                case SubscribeAttempt.AlreadyConnected: return 0;
-                case SubscribeAttempt.Deferred: return 1;
+                NoteRestoreDeferred();
+                return 1;
             }
-
-            if (((Flags | flags) & CommandFlags.FireAndForget) != 0)
-            {
-                ExecuteFireAndObserve(subscriber, message, selected, claim);
-            }
-            else
-            {
-                try
-                {
-                    _ = subscriber.ExecuteSync(message, Processor, selected);
-                }
-                catch (Exception ex)
-                {
-                    subscriber.multiplexer.OnSubscribeAttemptFailed(ex);
-                    throw;
-                }
-                finally
-                {
-                    // normally already resolved by the ack; backstop for failures
-                    Release(claim);
-                }
-            }
-
+            var selected = SelectServer(subscriber.multiplexer, channel, SubscriptionAction.Subscribe, flags);
+            WaitUnlessDeclined(subscriber, SendAsync(subscriber, channel, SubscriptionAction.Subscribe, flags, selected), flags);
             return 1;
-        }
-
-        private enum SubscribeAttempt
-        {
-            AlreadyConnected, // a competing attempt confirmed a live server concurrently; nothing to do
-            Deferred, // another attempt is in flight and this is an internal restore; it owns the retry
-            Begun, // proceed to subscribe (holding the claim, when one was available)
-        }
-
-        private SubscribeAttempt BeginSubscribeAttempt(RedisSubscriber subscriber, in RedisChannel channel, ServerEndPoint? selected, bool internalCall, out PendingClaim? claim)
-        {
-            while (!TryClaim(selected, out claim, out var inFlight))
-            {
-                if (internalCall)
-                {
-                    // another subscribe attempt is already in flight; back off - if it is acknowledged,
-                    // there is nothing left to do; if it fails, releasing its claim re-drives the restore
-                    // on our behalf (the restore paths are event-driven: nothing else would retry it)
-                    inFlight.DeferTo(subscriber, channel);
-                    if (ReferenceEquals(Volatile.Read(ref _pending), inFlight)) return SubscribeAttempt.Deferred;
-
-                    // it completed while we were registering our interest, so it may not have seen
-                    // it; go around again and compete for the claim ourselves
-                    continue;
-                }
-
-                // a user-initiated subscribe must preserve "acknowledged or thrown" semantics, so it
-                // cannot silently defer to the in-flight attempt (which may yet fail, unobserved by
-                // this caller); proceed unclaimed - ack-time reconciliation mops up any duplicate
-                claim = null;
-                break;
-            }
-
-            // we're not appropriately connected, so blank the server out for eligible reconnection -
-            // but only a stale (disconnected) one: a competing attempt's ack may have installed a
-            // live server since the connected check above, and wiping that would orphan a confirmed
-            // server-side registration whose ack has already been consumed (#3336)
-            var current = Volatile.Read(ref _currentServer);
-            if (current is { IsSubscriberConnected: true })
-            {
-                Release(claim);
-                return SubscribeAttempt.AlreadyConnected;
-            }
-
-            if (current is not null)
-            {
-                Interlocked.CompareExchange(ref _currentServer, null, current);
-            }
-
-            return SubscribeAttempt.Begun;
-        }
-
-        private void ExecuteFireAndObserve(RedisSubscriber subscriber, Message message, ServerEndPoint? server, PendingClaim? claim)
-        {
-            try
-            {
-                // fire-and-observe: never block (restore paths run inside result processing),
-                // but watch the outcome so a failed attempt releases the claim for retry
-                ObserveClaim(subscriber.ExecuteAsync(message, Processor, server), claim, subscriber.multiplexer);
-            }
-            catch (Exception ex)
-            {
-                subscriber.multiplexer.OnSubscribeAttemptFailed(ex);
-                Release(claim);
-                throw;
-            }
-        }
-
-        private bool TryClaim(ServerEndPoint? selected, out PendingClaim? claim, [NotNullWhen(false)] out PendingClaim? inFlight)
-        {
-            inFlight = null;
-            if (selected is null)
-            {
-                // nothing selectable right now, so there is no server to claim against; the attempt
-                // goes unclaimed (ack-time reconciliation still protects against duplicates) - but
-                // not while a claimed attempt is in flight on a live connection, which this one
-                // would otherwise race onto whichever server the message is eventually routed to
-                claim = null;
-                var live = Volatile.Read(ref _pending);
-                if (live is null || !live.Server.IsSubscriberConnected) return true;
-
-                inFlight = live;
-                return false;
-            }
-
-            claim = new PendingClaim(this, selected);
-            var existing = Volatile.Read(ref _pending);
-            while (true)
-            {
-                // if another subscribe attempt is already in flight, back off; its completion
-                // (ack or failure) will resolve the state, retried via the usual restore paths -
-                // unless it is aimed at a server we are no longer connected to: that attempt is
-                // parked in a backlog that may never drain (or only when a long timeout expires),
-                // and nothing re-drives the restores that deferred to it, so the subscription
-                // would sit on no server at all; take the claim over instead. If the parked
-                // attempt is ever written and acknowledged, ack-time reconciliation mops it up.
-                if (existing is not null && existing.Server.IsSubscriberConnected)
-                {
-                    inFlight = existing;
-                    return false;
-                }
-
-                var seen = Interlocked.CompareExchange(ref _pending, claim, existing);
-                if (ReferenceEquals(seen, existing))
-                {
-                    // a taken-over claim can no longer release itself (it is not the pending one), so
-                    // a restore that deferred to it would be forgotten; we are an attempt for the same
-                    // subscription, so that restore is now owed by us instead
-                    if (existing is not null && existing.TryTakeDeferred(out var subscriber, out var channel))
-                    {
-                        claim.DeferTo(subscriber, channel);
-                    }
-
-                    return true;
-                }
-
-                existing = seen;
-            }
-        }
-
-        private void Release(PendingClaim? claim)
-        {
-            if (claim is not null
-                && ReferenceEquals(Interlocked.CompareExchange(ref _pending, null, claim), claim)
-                && claim.TryTakeDeferred(out var subscriber, out var channel)
-                && !IsRetired
-                && !IsConnectedAny())
-            {
-                // this attempt ended without a confirmed server (an ack clears the claim directly, in
-                // TryAdoptEndpoint, and never comes through here), and a restore backed off in its
-                // favour; that restore is owed, so run it now
-                try
-                {
-                    ObserveClaim(EnsureSubscribedToServerAsync(subscriber, channel, CommandFlags.FireAndForget, internalCall: true), null, subscriber.multiplexer);
-                }
-                catch (Exception ex)
-                {
-                    subscriber.multiplexer.OnInternalError(ex);
-                }
-            }
-        }
-
-        private static void ObserveClaim(Task task, PendingClaim? claim, ConnectionMultiplexer multiplexer)
-            => task.ContinueWith(
-                t =>
-                {
-                    // (a closure rather than tuple state: the library must not reference System.ValueTuple)
-                    if (t.Status is not TaskStatus.RanToCompletion)
-                    {
-                        // observed; the next heartbeat retries it, if it can pass (RetryFailedSubscriptions)
-                        multiplexer.OnSubscribeAttemptFailed(t.Exception);
-                    }
-                    claim?.Release();
-                },
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
-
-        internal override void RetryFailedSubscribe(RedisSubscriber subscriber, in RedisChannel channel)
-        {
-            if (IsRetired || IsConnectedAny()) return;
-
-            var message = GetSubscriptionMessage(channel, SubscriptionAction.Subscribe, CommandFlags.None, internalCall: true, stripFireAndForget: true);
-            var server = subscriber.multiplexer.SelectServer(message);
-            if (server is not { IsSubscriberConnected: true })
-            {
-                // restored when that subscription connection reconnects; but if that server is never coming back, a
-                // later heartbeat may select one that is up
-                subscriber.multiplexer.MarkSubscribeRetryOwed();
-                return;
-            }
-
-            // an internal restore: it defers to any attempt already in flight, and a failure is observed (and so
-            // retried at the next heartbeat) by ExecuteFireAndObserve
-            ObserveSubscribeFault(EnsureSubscribedToServerAsync(subscriber, channel, CommandFlags.FireAndForget, internalCall: true, server), subscriber.multiplexer);
         }
 
         private void RemoveIncorrectRouting(RedisSubscriber subscriber, in RedisChannel channel, CommandFlags flags, bool internalCall)
@@ -758,12 +1008,17 @@ public partial class ConnectionMultiplexer
             {
                 // if we consider replicas, there can be multiple valid target servers; we can't ask
                 // "is this the correct server?", but we can ask "is it suitable?", based on the slot
-                if (!subscriber.multiplexer.ServerSelectionStrategy.CanServeSlot(_currentServer, channel))
+                // the core's own map where it has one, since the MOVED that announced a migration corrects
+                // it directly and the selector's waits for a reconfiguration; see RespConnectionManager.CanServe
+                var canServe = subscriber.multiplexer.ConnectionsIfCreated?.CanServe(current.EndPoint, channel) is { } byCore
+                    ? byCore
+                    : subscriber.multiplexer.ServerSelectionStrategy.CanServeSlot(_currentServer, channel);
+                if (!canServe)
                 {
-                    var message = GetSubscriptionMessage(channel, SubscriptionAction.Unsubscribe, flags | CommandFlags.FireAndForget, internalCall);
-                    subscriber.multiplexer.ExecuteSyncImpl(message, Processor, current);
-                    // pre-emptively disconnect (F+F) - but only the server we just unsubscribed;
-                    // a concurrent ack may have installed a different server, which must survive
+                    _ = SendAsync(subscriber, channel, SubscriptionAction.Unsubscribe, flags | CommandFlags.FireAndForget, current);
+
+                    // pre-emptively disconnect (F+F) - but only the server just unsubscribed; a concurrent
+                    // acknowledgement may have recorded a different one, which must survive
                     Interlocked.CompareExchange(ref _currentServer, null, current);
                 }
             }
@@ -778,71 +1033,20 @@ public partial class ConnectionMultiplexer
         {
             if (IsRetired) return 0;
             RemoveIncorrectRouting(subscriber, in channel, flags, internalCall);
-            if (IsConnectedAny()) return 0;
+            // not live, so blank it out for eligible reconnection
+            if (ClearUnlessLive()) return 0;
 
-            var message = GetSubscriptionMessage(channel, SubscriptionAction.Subscribe, flags, internalCall, stripFireAndForget: true);
-            server ??= subscriber.multiplexer.SelectServer(message);
-            switch (BeginSubscribeAttempt(subscriber, channel, server, internalCall, out var claim))
+            // An internal restore defers to an attempt already in flight, but still counts as a pending change. A
+            // user subscribe does not defer: it could not see that attempt fail, and must return only once its own
+            // subscribe is acknowledged (or throw); should both be acknowledged, TryAdoptEndpoint keeps one.
+            if (HasSendInFlight && internalCall)
             {
-                case SubscribeAttempt.AlreadyConnected: return 0;
-                case SubscribeAttempt.Deferred: return 1;
+                NoteRestoreDeferred();
+                return 1;
             }
-
-            if (((Flags | flags) & CommandFlags.FireAndForget) != 0)
-            {
-                ExecuteFireAndObserve(subscriber, message, server, claim);
-            }
-            else
-            {
-                try
-                {
-                    await subscriber.ExecuteAsync(message, Processor, server).ForAwait();
-                }
-                catch (Exception ex)
-                {
-                    subscriber.multiplexer.OnSubscribeAttemptFailed(ex);
-                    throw;
-                }
-                finally
-                {
-                    // normally already resolved by the ack; backstop for failures
-                    Release(claim);
-                }
-            }
-
+            server ??= SelectServer(subscriber.multiplexer, channel, SubscriptionAction.Subscribe, flags);
+            await SendAsync(subscriber, channel, SubscriptionAction.Subscribe, flags, server).ForAwait();
             return 1;
-        }
-
-        private sealed class PendingClaim(SingleNodeSubscription owner, ServerEndPoint server)
-        {
-            private RedisSubscriber? _deferredSubscriber;
-            private RedisChannel _deferredChannel;
-
-            public ServerEndPoint Server { get; } = server;
-
-            // records that a restore backed off in favour of this attempt; see Release
-            public void DeferTo(RedisSubscriber subscriber, in RedisChannel channel)
-            {
-                lock (this)
-                {
-                    _deferredChannel = channel;
-                    _deferredSubscriber = subscriber;
-                }
-            }
-
-            public bool TryTakeDeferred([NotNullWhen(true)] out RedisSubscriber? subscriber, out RedisChannel channel)
-            {
-                lock (this)
-                {
-                    subscriber = _deferredSubscriber;
-                    channel = _deferredChannel;
-                    _deferredSubscriber = null;
-                }
-
-                return subscriber is not null;
-            }
-
-            public void Release() => owner.Release(this);
         }
     }
 
@@ -855,7 +1059,7 @@ public partial class ConnectionMultiplexer
         {
             foreach (var server in _servers)
             {
-                if (server.Value is { IsSubscriberConnected: true }) return true;
+                if (IsLiveOn(server.Value)) return true;
             }
 
             return false;
@@ -866,61 +1070,65 @@ public partial class ConnectionMultiplexer
             int count = 0;
             foreach (var server in _servers)
             {
-                if (server.Value is { IsSubscriberConnected: true }) count++;
+                if (IsLiveOn(server.Value)) count++;
             }
 
             return count;
         }
 
         internal override bool IsConnectedTo(EndPoint endpoint)
-            => _servers.TryGetValue(endpoint, out var server)
-               && server.IsSubscriberConnected;
+            => _servers.TryGetValue(endpoint, out var server) && IsLiveOn(server);
+
+        internal override bool NamesEndpoint(EndPoint endpoint) => _servers.ContainsKey(endpoint);
 
         internal override bool TryAdoptEndpoint(ServerEndPoint server)
         {
-            // multi-node subscriptions want every eligible node, so an ack is only a stray if retired
-            var ep = server.EndPoint;
-            if (!_servers.TryAdd(ep, server))
-            {
-                _servers[ep] = server;
-            }
-
+            AddEndpoint(server); // every node carries one, so an acknowledgement is only unwanted once retired
             return !IsRetired;
         }
 
-        internal override bool TryRemoveEndpoint(ServerEndPoint expected)
-        {
-            return _servers.TryRemove(expected.EndPoint, out _);
-        }
+        internal override void RecordRetiringEndpoint(ServerEndPoint server) => AddEndpoint(server);
 
-        internal override void RecordRetiringEndpoint(ServerEndPoint server)
+        internal override void RetryFailedSubscribe(RedisSubscriber subscriber, in RedisChannel channel)
         {
-            if (server.IsSubscriberConnected)
+            if (IsRetired) return;
+
+            foreach (var server in subscriber.multiplexer.GetServerSnapshot())
             {
-                _servers[server.EndPoint] = server;
+                // nodes whose subscription connection is down are restored when it reconnects; a duplicate subscribe (one
+                // merely slow to be acknowledged) is harmless, since the server treats it as a no-op
+                if (IsSubscriptionUp(server) && GetSubscriptionChange(server, CommandFlags.None) == SubscriptionAction.Subscribe)
+                {
+                    _ = SendAsync(subscriber, channel, SubscriptionAction.Subscribe, CommandFlags.None, server).ObserveErrors();
+                }
             }
         }
 
-        internal override bool DoesNotWantServer(ServerEndPoint server)
-        {
-            bool useReplica = (Flags & CommandFlags.DemandReplica) != 0;
-            bool shouldBeConnected = (server.ServerType != ServerType.Sentinel) & (server.IsReplica == useReplica);
-            return !shouldBeConnected;
-        }
+        internal override bool DoesNotWantServer(ServerEndPoint server) => !ShouldBeConnected(server);
 
         internal override bool UnsubscribeRetiring(ConnectionMultiplexer multiplexer, in RedisChannel channel)
         {
             RemoveDisconnectedEndpoints();
             foreach (var pair in _servers)
             {
-                var server = pair.Value;
-                if (server.IsSubscriberConnected)
-                {
-                    multiplexer.TryUnsubscribeRetiringServer(this, channel, server);
-                }
+                if (IsLiveOn(pair.Value)) multiplexer.TryUnsubscribeRetiringServer(this, channel, pair.Value);
             }
 
             return IsConnectedAny();
+        }
+
+        internal override void AddEndpoint(ServerEndPoint server)
+        {
+            var ep = server.EndPoint;
+            if (!_servers.TryAdd(ep, server))
+            {
+                _servers[ep] = server;
+            }
+        }
+
+        internal override bool TryRemoveEndpoint(ServerEndPoint expected)
+        {
+            return _servers.TryRemove(expected.EndPoint, out _);
         }
 
         internal override ServerEndPoint? GetAnyCurrentServer()
@@ -930,7 +1138,7 @@ public partial class ConnectionMultiplexer
             foreach (var server in _servers)
             {
                 last = server.Value;
-                if (last is { IsSubscriberConnected: true })
+                if (IsLiveOn(last))
                 {
                     break;
                 }
@@ -947,7 +1155,12 @@ public partial class ConnectionMultiplexer
             int count = 0;
             foreach (var server in _servers)
             {
-                if (!server.Value.IsSubscriberConnected)
+                // NOT connected is what gets removed - this read `IsSubscriberConnected` with no negation,
+                // which is inverted against both this method's name and the single-node sibling. The
+                // effect was benign because GetSubscriptionChange re-checks liveness rather than trusting
+                // the record, so the cost was redundant SUBSCRIBEs on reconfigure rather than a lost
+                // subscription; it is still the opposite of what it says.
+                if (!IsLiveOn(server.Value))
                 {
                     // flag for removal
                     if (scratch.Length == count) // need to resize the scratch buffer, using the pool
@@ -989,25 +1202,8 @@ public partial class ConnectionMultiplexer
                 var change = GetSubscriptionChange(server, flags);
                 if (change is not null)
                 {
-                    // make it so
-                    var action = change.GetValueOrDefault();
-                    if (action == SubscriptionAction.Subscribe && IsFireAndForget(flags))
-                    {
-                        SubscribeAndObserve(subscriber, channel, flags, internalCall, server);
-                    }
-                    else
-                    {
-                        var message = GetSubscriptionMessage(channel, action, flags, internalCall);
-                        try
-                        {
-                            subscriber.ExecuteSync(message, Processor, server);
-                        }
-                        catch (Exception ex)
-                        {
-                            if (action == SubscriptionAction.Subscribe) muxer.OnSubscribeAttemptFailed(ex);
-                            throw;
-                        }
-                    }
+                    WaitUnlessDeclined(subscriber, SendAsync(subscriber, channel, change.GetValueOrDefault(), flags, server), flags);
+
                     delta++;
                 }
             }
@@ -1015,47 +1211,13 @@ public partial class ConnectionMultiplexer
             return delta;
         }
 
-        internal override void RetryFailedSubscribe(RedisSubscriber subscriber, in RedisChannel channel)
-        {
-            if (IsRetired) return;
-
-            var muxer = subscriber.multiplexer;
-            foreach (var server in muxer.GetServerSnapshot())
-            {
-                // nodes whose subscription connection is down are restored when it reconnects; a duplicate subscribe
-                // (one merely slow to be acknowledged) is harmless, since the server treats it as a no-op
-                if (server.IsSubscriberConnected && GetSubscriptionChange(server, CommandFlags.None) == SubscriptionAction.Subscribe)
-                {
-                    SubscribeAndObserve(subscriber, channel, CommandFlags.None, internalCall: true, server);
-                }
-            }
-        }
-
-        private bool IsFireAndForget(CommandFlags flags) => ((Flags | flags) & CommandFlags.FireAndForget) != 0;
-
-        // a subscribe nobody waits for: it is still sent as a normal command (fire-and-forget would complete it when
-        // written, so a declined subscribe would go unseen), and watched, so that a failure is retried
-        private void SubscribeAndObserve(RedisSubscriber subscriber, in RedisChannel channel, CommandFlags flags, bool internalCall, ServerEndPoint server)
-        {
-            var message = GetSubscriptionMessage(channel, SubscriptionAction.Subscribe, flags, internalCall, stripFireAndForget: true);
-            Task task;
-            try
-            {
-                task = subscriber.ExecuteAsync(message, Processor, server);
-            }
-            catch (Exception ex)
-            {
-                subscriber.multiplexer.OnSubscribeAttemptFailed(ex);
-                throw;
-            }
-            ObserveSubscribeFault(task, subscriber.multiplexer);
-        }
+        // exclude sentinel, and only use replicas if we're explicitly asking for them
+        private bool ShouldBeConnected(ServerEndPoint server)
+            => (server.ServerType != ServerType.Sentinel) & (server.IsReplica == ((Flags & CommandFlags.DemandReplica) != 0));
 
         private SubscriptionAction? GetSubscriptionChange(ServerEndPoint server, CommandFlags flags)
         {
-            // exclude sentinel, and only use replicas if we're explicitly asking for them
-            bool useReplica = (Flags & CommandFlags.DemandReplica) != 0;
-            bool shouldBeConnected = (server.ServerType != ServerType.Sentinel) & (server.IsReplica == useReplica);
+            bool shouldBeConnected = ShouldBeConnected(server);
             if (shouldBeConnected == IsConnectedTo(server.EndPoint))
             {
                 return null;
@@ -1083,25 +1245,8 @@ public partial class ConnectionMultiplexer
                     var change = GetSubscriptionChange(loopServer, flags);
                     if (change is not null)
                     {
-                        // make it so
-                        var action = change.GetValueOrDefault();
-                        if (action == SubscriptionAction.Subscribe && IsFireAndForget(flags))
-                        {
-                            SubscribeAndObserve(subscriber, channel, flags, internalCall, loopServer);
-                        }
-                        else
-                        {
-                            var message = GetSubscriptionMessage(channel, action, flags, internalCall);
-                            try
-                            {
-                                await subscriber.ExecuteAsync(message, Processor, loopServer).ForAwait();
-                            }
-                            catch (Exception ex)
-                            {
-                                if (action == SubscriptionAction.Subscribe) muxer.OnSubscribeAttemptFailed(ex);
-                                throw;
-                            }
-                        }
+                        await SendAsync(subscriber, channel, change.GetValueOrDefault(), flags, loopServer).ForAwait();
+
                         delta++;
                     }
                 }
@@ -1117,31 +1262,17 @@ public partial class ConnectionMultiplexer
             bool internalCall)
         {
             MarkRetired();
-
             bool any = false;
-            try
+            foreach (var server in _servers)
             {
-                foreach (var server in _servers)
-                {
-                    var message = GetSubscriptionMessage(channel, SubscriptionAction.Unsubscribe, flags, internalCall);
-                    any |= subscriber.ExecuteSync(message, Processor, server.Value);
-                }
-            }
-            catch
-            {
-                if (IsConnectedAny())
-                {
-                    MarkUnsubscribeRetryNeeded();
-                    subscriber.multiplexer.TrackRetiringSubscription(this, channel);
-                }
-
-                throw;
+                WaitUnlessDeclined(subscriber, SendAsync(subscriber, channel, SubscriptionAction.Unsubscribe, flags, server.Value), flags);
+                any = true;
             }
 
             return any;
         }
 
-        internal override async Task<bool> UnsubscribeFromServerAsync(
+        internal override Task<bool> UnsubscribeFromServerAsync(
             RedisSubscriber subscriber,
             RedisChannel channel,
             CommandFlags flags,
@@ -1151,22 +1282,14 @@ public partial class ConnectionMultiplexer
             MarkRetired();
 
             // issue all of them before awaiting any, so that they are all issued synchronously (see RegistrationLock)
-            var pending = new List<Task<bool>>();
+            var pending = new List<Task>();
             foreach (var server in _servers)
             {
-                var message = GetSubscriptionMessage(channel, SubscriptionAction.Unsubscribe, flags, internalCall);
-                var task = subscriber.ExecuteAsync(message, Processor, server.Value);
-                ObserveUnsubscribeFault(task, subscriber.multiplexer, channel, server.Value);
-                pending.Add(task);
+                pending.Add(SendAsync(subscriber, channel, SubscriptionAction.Unsubscribe, flags, server.Value));
             }
 
-            bool any = false;
-            foreach (var task in pending)
-            {
-                any |= await task.ForAwait();
-            }
-
-            return any;
+            if (pending.Count == 0) return CompletedTask<bool>.FromResult(false, asyncState);
+            return AsTrue(pending.Count == 1 ? pending[0] : Task.WhenAll(pending), asyncState);
         }
     }
 }

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Linq;
 using System.Net;
@@ -56,6 +56,13 @@ public class ReadOnlyReplyUnitTests(ITestOutputHelper log)
             }
             return base.Info(client, in request);
         }
+
+        // v4 reads a role with ROLE rather than INFO replication; either counts
+        protected override TypedRedisValue Role(RedisClient client, in RedisRequest request)
+        {
+            Interlocked.Increment(ref _roleReads);
+            return base.Role(client, in request);
+        }
     }
 
     // #3383: a planned switch between known nodes - REPLICAOF NO ONE on the replica, REPLICAOF on the old primary -
@@ -102,9 +109,10 @@ public class ReadOnlyReplyUnitTests(ITestOutputHelper log)
                 refused++;
                 lastFailure = sinceSwitch.Elapsed;
             }
-            catch (RedisConnectionException)
+            catch (Exception ex) when (ex is RedisConnectionException || (ex is RedisCommandException && ex.Message.Contains("replica")))
             {
                 // the window between noticing the demotion and electing the new primary: no writable server yet
+                // (v4 refuses the write client-side, on the node now known to be a replica, where v3 had no connection)
                 unavailable++;
                 lastFailure = sinceSwitch.Elapsed;
             }

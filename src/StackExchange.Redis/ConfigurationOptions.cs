@@ -18,6 +18,7 @@ using RESPite;
 using RESPite.Buffers;
 using RESPite.Streams;
 using StackExchange.Redis.Availability;
+using StackExchange.Redis.Caching;
 using StackExchange.Redis.Configuration;
 
 namespace StackExchange.Redis
@@ -46,16 +47,16 @@ namespace StackExchange.Redis
                 return tmp;
             }
 
-            public static float ParseSingle(string key, string value)
-            {
-                if (!Format.TryParseDouble(value, out double tmp)) throw new ArgumentOutOfRangeException(key, $"Keyword '{key}' requires a numeric value; the value '{value}' is not recognised.");
-                return (float)tmp;
-            }
-
             public static long ParseInt64(string key, string value)
             {
                 if (!Format.TryParseInt64(value, out long tmp)) throw new ArgumentOutOfRangeException(key, $"Keyword '{key}' requires an integer value; the value '{value}' is not recognised.");
                 return tmp;
+            }
+
+            public static float ParseSingle(string key, string value)
+            {
+                if (!Format.TryParseDouble(value, out double tmp)) throw new ArgumentOutOfRangeException(key, $"Keyword '{key}' requires a numeric value; the value '{value}' is not recognised.");
+                return (float)tmp;
             }
 
             internal static bool ParseBoolean(string key, string value)
@@ -191,8 +192,8 @@ namespace StackExchange.Redis
                 MaintenanceRelaxedWindowMax = "maintRelaxedWindowMax",
                 MaintenancePostEventRelaxedDuration = "maintPostEventRelaxed",
                 HighIntegrity = "highIntegrity",
-                MaxReplySize = "maxReplySize",
                 SharedSubscriptionConnection = "sharedSubscriptionConnection",
+                MaxReplySize = "maxReplySize",
                 TcpKeepAlive = "tcpKeepAlive";
 
             private static readonly Dictionary<string, string> normalizedOptions = new[]
@@ -237,8 +238,8 @@ namespace StackExchange.Redis
                 MaintenanceRelaxedWindowMax,
                 MaintenancePostEventRelaxedDuration,
                 HighIntegrity,
-                MaxReplySize,
                 SharedSubscriptionConnection,
+                MaxReplySize,
                 TcpKeepAlive,
             }.ToDictionary(x => x, StringComparer.OrdinalIgnoreCase);
 
@@ -302,6 +303,7 @@ namespace StackExchange.Redis
             TopologyRefreshSecondsHasValue = 1UL << 41,
             SharedSubscriptionConnectionHasValue = 1UL << 42,
             SharedSubscriptionConnectionValue = 1UL << 43,
+            MaxReplySizeHasValue = 1UL << 44,
         }
 
         private OptionFlags optionFlags;
@@ -314,10 +316,9 @@ namespace StackExchange.Redis
 
         private Version? defaultVersion;
 
-        private long? maxReplySize;
-
         private int keepAlive, asyncTimeout, syncTimeout, connectTimeout, responseTimeout, connectRetry, configCheckSeconds, defaultDatabase;
         private int topologyRefreshSeconds;
+        private long maxReplySize;
 
         private Proxy proxy;
 
@@ -552,6 +553,7 @@ namespace StackExchange.Redis
         public void TrustIssuer(string issuerCertificatePath) => CertificateValidationCallback = TrustIssuerCallback(issuerCertificatePath);
 
 #if NET
+
         /// <summary>
         /// Supply a user certificate from a PEM file pair and enable TLS.
         /// </summary>
@@ -709,6 +711,30 @@ namespace StackExchange.Redis
         {
             get => HasValue(OptionFlags.ConnectRetryHasValue) ? connectRetry : Defaults.ConnectRetry;
             set => SetWithValue(OptionFlags.ConnectRetryHasValue, ref connectRetry, value);
+        }
+
+        /// <summary>
+        /// The largest single reply, in bytes, that a connection will accept from a server; <c>0</c> or a negative value
+        /// means no limit.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// This is the size of one complete top-level reply frame, including every nested element and the RESP framing
+        /// itself, on every connection (interactive and subscription). A reply that is larger - or that declares a bulk
+        /// string larger - fails the connection with <see cref="ConnectionFailureType.ProtocolFailure"/> rather than being
+        /// buffered, so a misbehaving or hostile server (or anything on the wire) cannot make the client hold an unbounded
+        /// amount of memory for one reply.
+        /// </para>
+        /// <para>
+        /// The default (<see cref="DefaultOptionsProvider.MaxReplySize"/>) is 2 GiB. Lower it to be more cautious.
+        /// Zero or negative means no configured limit; whatever the setting, a single reply can never be larger than the
+        /// largest array .NET supports (just under 2 GiB), and a larger one fails the connection too.
+        /// </para>
+        /// </remarks>
+        public long MaxReplySize
+        {
+            get => HasValue(OptionFlags.MaxReplySizeHasValue) ? maxReplySize : Defaults.MaxReplySize;
+            set => SetWithValue(OptionFlags.MaxReplySizeHasValue, ref maxReplySize, value);
         }
 
         /// <summary>
@@ -1002,6 +1028,7 @@ namespace StackExchange.Redis
         public SocketManager? SocketManager { get; set; }
 
 #if NET
+
         /// <summary>
         /// A <see cref="SslClientAuthenticationOptions"/> provider for a given host, for custom TLS connection options.
         /// Note: this overrides *all* other TLS and certificate settings, only for advanced use cases.
@@ -1077,24 +1104,6 @@ namespace StackExchange.Redis
         }
 
         /// <summary>
-        /// The maximum size, in bytes, of a single reply from the server, including any nested elements and the
-        /// protocol framing; a reply that exceeds this fails the connection with
-        /// <see cref="ConnectionFailureType.ProtocolFailure"/> instead of being buffered. Zero or negative means no
-        /// configured limit.
-        /// </summary>
-        /// <remarks>
-        /// This bounds the memory a single reply can consume, including from a misbehaving or compromised server.
-        /// The default (<see cref="DefaultOptionsProvider.MaxReplySize"/>) is 2 GiB; lower it to be more cautious.
-        /// Whatever the setting, a single reply can never be larger than the largest array .NET supports (just under
-        /// 2 GiB); a larger one is a protocol failure too.
-        /// </remarks>
-        public long MaxReplySize
-        {
-            get => maxReplySize ?? Defaults.MaxReplySize;
-            set => maxReplySize = value;
-        }
-
-        /// <summary>
         /// Tie-breaker used to choose between primaries (must match the endpoint exactly).
         /// </summary>
         public string TieBreaker
@@ -1139,9 +1148,10 @@ namespace StackExchange.Redis
         /// default), or <c>0</c> to never do so.
         /// </summary>
         /// <remarks>
-        /// Sends an <c>INFO replication</c> on each *established* interactive connection. That is how a
-        /// primary/replica change is noticed on a deployment that does not announce one, and it doubles as the
-        /// keep-alive for those sockets, which is why the interval is short.
+        /// Re-reads the role of each *established* interactive connection's server (<c>ROLE</c>; v3
+        /// sent <c>INFO replication</c>). That is how a primary/replica change is noticed on a deployment that
+        /// does not announce one - a primary demoted in place under sentinel, say - and it doubles as a keep-alive
+        /// for those sockets, which is why the interval is short.
         /// <para>
         /// Despite the name, this is not a topology re-read. It asks a server we are already talking to what it
         /// says about itself, so it reveals nothing about servers we cannot reach, about endpoints that have
@@ -1173,7 +1183,7 @@ namespace StackExchange.Redis
         /// </para>
         /// <para>
         /// Distinct from <see cref="ConfigCheckSeconds"/>, which despite its name does not re-read topology -
-        /// it sends an <c>INFO replication</c> on an established connection to check a server's role.
+        /// it asks an established connection's server for its role.
         /// </para>
         /// </remarks>
         public int TopologyRefreshSeconds
@@ -1213,7 +1223,6 @@ namespace StackExchange.Redis
             syncTimeout = syncTimeout,
             asyncTimeout = asyncTimeout,
             defaultVersion = defaultVersion,
-            maxReplySize = maxReplySize,
             connectTimeout = connectTimeout,
             user = user,
             sentinelUser = sentinelUser,
@@ -1234,6 +1243,7 @@ namespace StackExchange.Redis
             connectRetry = connectRetry,
             configCheckSeconds = configCheckSeconds,
             topologyRefreshSeconds = topologyRefreshSeconds,
+            maxReplySize = maxReplySize,
             responseTimeout = responseTimeout,
             defaultDatabase = defaultDatabase,
             reconnectRetryPolicy = reconnectRetryPolicy,
@@ -1246,6 +1256,7 @@ namespace StackExchange.Redis
             SslClientAuthenticationOptions = SslClientAuthenticationOptions,
 #endif
             Tunnel = Tunnel,
+            ClientCache = ClientCache,
             LibraryName = LibraryName,
             _protocol = _protocol,
             _maintenanceNotifications = _maintenanceNotifications,
@@ -1261,6 +1272,7 @@ namespace StackExchange.Redis
 #endif
             RequestBufferPool = RequestBufferPool,
             ResponseBufferPool = ResponseBufferPool,
+            ConnectMode = ConnectMode,
         };
 
         /// <summary>
@@ -1345,8 +1357,8 @@ namespace StackExchange.Redis
             Append(sb, OptionKeys.DefaultDatabase, OptionFlags.DefaultDatabaseHasValue, in defaultDatabase);
             Append(sb, OptionKeys.SetClientLibrary, OptionFlags.SetClientLibraryHasValue, OptionFlags.SetClientLibraryValue);
             Append(sb, OptionKeys.HighIntegrity, OptionFlags.HighIntegrityHasValue, OptionFlags.HighIntegrityValue);
-            if (maxReplySize is { } maxReply) Append(sb, OptionKeys.MaxReplySize, Format.ToString(maxReply));
             Append(sb, OptionKeys.SharedSubscriptionConnection, OptionFlags.SharedSubscriptionConnectionHasValue, OptionFlags.SharedSubscriptionConnectionValue);
+            if (HasValue(OptionFlags.MaxReplySizeHasValue)) Append(sb, OptionKeys.MaxReplySize, Format.ToString(maxReplySize));
             if (HasValue(OptionFlags.ProtocolHasValue)) Append(sb, OptionKeys.Protocol, FormatProtocol(_protocol));
             // only when the caller set it *and* it can be named: an inferred provider must not be baked into
             // the string, or re-parsing would pin a choice that was only ever a guess from the endpoints
@@ -1449,9 +1461,9 @@ namespace StackExchange.Redis
             optionFlags = OptionFlags.None;
             ClientName = ServiceName = user = password = tieBreaker = sslHost = configChannel = null;
             keepAlive = syncTimeout = asyncTimeout = connectTimeout = responseTimeout = connectRetry = configCheckSeconds = defaultDatabase = 0;
+            maxReplySize = 0;
             sslProtocols = default;
             defaultVersion = null;
-            maxReplySize = null;
             heartbeatInterval = default;
             EndPoints.Clear();
             commandMap = null;
@@ -1472,6 +1484,7 @@ namespace StackExchange.Redis
             SslClientAuthenticationOptions = null;
 #endif
             Tunnel = null;
+            ClientCache = null;
             _protocol = default;
             _maintenanceNotifications = default;
             _maintenanceRelaxedTimeout = _maintenanceRelaxedWindowMax = _maintenancePostEventRelaxedDuration = default;
@@ -1563,6 +1576,9 @@ namespace StackExchange.Redis
                         case OptionKeys.TopologyRefreshSeconds:
                             TopologyRefreshSeconds = OptionKeys.ParseInt32(key, value);
                             break;
+                        case OptionKeys.MaxReplySize:
+                            MaxReplySize = OptionKeys.ParseInt64(key, value);
+                            break;
                         case OptionKeys.ConfigCheckSeconds:
                             ConfigCheckSeconds = OptionKeys.ParseInt32(key, value);
                             break;
@@ -1604,9 +1620,6 @@ namespace StackExchange.Redis
                             break;
                         case OptionKeys.HighIntegrity:
                             HighIntegrity = OptionKeys.ParseBoolean(key, value);
-                            break;
-                        case OptionKeys.MaxReplySize:
-                            MaxReplySize = OptionKeys.ParseInt64(key, value);
                             break;
                         case OptionKeys.SharedSubscriptionConnection:
                             SharedSubscriptionConnection = OptionKeys.ParseBoolean(key, value);
@@ -1702,6 +1715,22 @@ namespace StackExchange.Redis
         /// Allows custom transport implementations, such as http-tunneling via a proxy.
         /// </summary>
         public Tunnel? Tunnel { get; set; }
+
+        /// <summary>
+        /// Enables a client-side cache on this connection, and says how it is built.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// <see langword="null"/> - the default - means no cache at all, which is the only safe default: a
+        /// cache changes what a read can return, and nobody should acquire that by upgrading.
+        /// </para>
+        /// <para>
+        /// Not part of the connection string. These are durations, prefixes and correctness choices rather
+        /// than a name, and round-tripping them through text would invite configuration by someone who had
+        /// not read what <see cref="CachePolicy.InvalidationGracePeriod"/> actually permits.
+        /// </para>
+        /// </remarks>
+        public CacheOptions? ClientCache { get; set; }
 
         /// <summary>
         /// Specify the redis protocol type.
@@ -1835,7 +1864,7 @@ namespace StackExchange.Redis
         public CircuitBreaker? CircuitBreaker { get; set; }
 
         /// <summary>
-        /// The retry policy used by <see cref="DatabaseExtensions.WithRetry"/> for databases
+        /// The retry policy used by <see cref="DatabaseExtensions.WithRetry(IDatabaseAsync, RetryPolicy?)"/> for databases
         /// obtained from this connection; when <c>null</c>, <see cref="RetryPolicy.Default"/> is used.
         /// </summary>
         /// <remarks>
@@ -1914,6 +1943,23 @@ namespace StackExchange.Redis
         /// The buffer pool to use when buffering responses, and for allocating <see cref="Lease{Byte}"/> results.
         /// </summary>
         public MemoryPool<byte>? ResponseBufferPool { get; set; }
+
+        /// <summary>
+        /// How eagerly connections to the configured endpoints are opened.
+        /// </summary>
+        /// <remarks>
+        /// <b>Internal, for now.</b> It was kept internal while it was a promise the client could not keep:
+        /// it governs the core's connections, and the v3 core dialled every endpoint regardless, so a
+        /// caller asking for <see cref="ConnectMode.Lazy"/> still got every socket opened. With that core
+        /// gone the promise can be kept, and making it public is a separate decision; see design notes 9d.
+        /// </remarks>
+        internal ConnectMode ConnectMode { get; set; }
+            // Eager, not Discover - the v3 core activated EVERY endpoint at connect,
+            // and the move is meant to preserve behaviour rather than improve on it. Discover is a real
+            // mode worth offering, but as a default it silently changes what a caller sees: with one
+            // socket open, a non-routed pub/sub probe lands on the same endpoint ten times out of ten,
+            // which ClusterTests.ClusterPubSub reads as "the channel is being routed when it should not be".
+            = ConnectMode.Eager;
 
         /// <summary>
         /// The buffer pool to use when buffering requests.

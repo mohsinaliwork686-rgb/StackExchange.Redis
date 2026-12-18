@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using RESPite;
+using StackExchange.Redis.Protocol;
 
 namespace StackExchange.Redis;
 
@@ -248,19 +249,16 @@ public class ArrayGrepRequest
         }
     }
 
-    internal Message CreateMessage(int db, RedisKey key, CommandFlags flags)
-    {
-        Freeze();
-        return new ArrayGrepMessage(db, key, this, flags);
-    }
-
     /// <summary>
     /// Describes a predicate used by an array grep operation.
     /// </summary>
     public abstract class Predicate
     {
         internal virtual int ArgCount => 2;
-        internal abstract void WriteTo(in MessageWriter writer);
+
+        /// <summary>Write this predicate through the interpolated builder.</summary>
+        internal abstract void WriteTo(scoped ref RespRequestBuilder handler);
+
         private protected Predicate() { }
 
         /// <summary>
@@ -295,10 +293,10 @@ public class ArrayGrepRequest
         {
             public override string ToString() => $"EXACT '{value}'";
 
-            internal override void WriteTo(in MessageWriter writer)
+            internal override void WriteTo(scoped ref RespRequestBuilder handler)
             {
-                writer.WriteRaw("$5\r\nEXACT\r\n"u8);
-                writer.WriteBulkString(value);
+                handler.AppendFormatted(RespLiterals.Exact);
+                handler.AppendFormatted(value);
             }
         }
 
@@ -306,10 +304,10 @@ public class ArrayGrepRequest
         {
             public override string ToString() => $"MATCH '{pattern}'";
 
-            internal override void WriteTo(in MessageWriter writer)
+            internal override void WriteTo(scoped ref RespRequestBuilder handler)
             {
-                writer.WriteRaw("$5\r\nMATCH\r\n"u8);
-                writer.WriteBulkString(pattern);
+                handler.AppendFormatted(RespLiterals.Match);
+                handler.AppendFormatted(pattern);
             }
         }
 
@@ -317,10 +315,10 @@ public class ArrayGrepRequest
         {
             public override string ToString() => $"GLOB '{pattern}'";
 
-            internal override void WriteTo(in MessageWriter writer)
+            internal override void WriteTo(scoped ref RespRequestBuilder handler)
             {
-                writer.WriteRaw("$4\r\nGLOB\r\n"u8);
-                writer.WriteBulkString(pattern);
+                handler.AppendFormatted(RespLiterals.Glob);
+                handler.AppendFormatted(pattern);
             }
         }
 
@@ -328,77 +326,82 @@ public class ArrayGrepRequest
         {
             public override string ToString() => $"RE '{re}'";
 
-            internal override void WriteTo(in MessageWriter writer)
+            internal override void WriteTo(scoped ref RespRequestBuilder handler)
             {
-                writer.WriteRaw("$2\r\nRE\r\n"u8);
-                writer.WriteBulkString(re);
+                handler.AppendFormatted(RespLiterals.Re);
+                handler.AppendFormatted(re);
             }
         }
     }
 
-    private sealed class ArrayGrepMessage(int db, RedisKey key, ArrayGrepRequest request, CommandFlags flags)
-        : Message.CommandKeyBase(db, flags, RedisCommand.ARGREP, key)
+    /// <summary>How many arguments this request renders, including the key.</summary>
+    /// <remarks>
+    /// On the request, so <c>ARGREP</c> can declare its argument count up front when it composes the command.
+    /// </remarks>
+    internal int ArgCount
     {
-        public override int ArgCount
+        get
         {
-            get
+            var count = 3; // key, start, end
+            var pCount = Count;
+            for (int i = 0; i < pCount; i++)
             {
-                var count = 3; // key, start, end
-                var pCount = request.Count;
-                for (int i = 0; i < pCount; i++)
-                {
-                    count += request[i].ArgCount;
-                }
-
-                if (request.IsIntersection) count++;
-                if (request.IsCaseInsensitive) count++;
-                if (request.IncludeValues) count++;
-                var limit = request.Limit;
-                if (limit.HasValue) count += 2;
-                return count;
+                count += this[i].ArgCount;
             }
+
+            if (IsIntersection) count++;
+            if (IsCaseInsensitive) count++;
+            if (IncludeValues) count++;
+            if (Limit.HasValue) count += 2;
+            return count;
+        }
+    }
+
+    /// <summary>Write everything after the key, through the interpolated builder.</summary>
+    /// <remarks>
+    /// <b>The token order is v3's, and must stay so</b>: the bounds swap when the request is reversed,
+    /// the predicates follow in the order they were added, and the three switches then <c>LIMIT</c> come
+    /// last. <see cref="ArgCount"/> must agree with what this writes.
+    /// </remarks>
+    internal void WriteTail(scoped ref RespRequestBuilder handler)
+    {
+        if (IsReversed)
+        {
+            WriteIndex(ref handler, End, isStart: false);
+            WriteIndex(ref handler, Start, isStart: true);
+        }
+        else
+        {
+            WriteIndex(ref handler, Start, isStart: true);
+            WriteIndex(ref handler, End, isStart: false);
         }
 
-        private static void AddIndex(in MessageWriter writer, RedisArrayIndex? index, ReadOnlySpan<byte> fallback)
+        var count = Count;
+        for (var i = 0; i < count; i++)
+        {
+            this[i].WriteTo(ref handler);
+        }
+
+        if (IsIntersection) handler.AppendFormatted(RespLiterals.And);
+        if (IsCaseInsensitive) handler.AppendFormatted(RespLiterals.NoCase);
+        if (IncludeValues) handler.AppendFormatted(RespLiterals.WithValues);
+
+        var limit = Limit;
+        if (limit.HasValue)
+        {
+            handler.AppendFormatted(RespLiterals.Limit);
+            handler.AppendFormatted(limit.GetValueOrDefault());
+        }
+
+        static void WriteIndex(scoped ref RespRequestBuilder handler, RedisArrayIndex? index, bool isStart)
         {
             if (index.HasValue)
             {
-                writer.WriteBulkString(index.GetValueOrDefault().Value);
+                handler.AppendFormatted(index.GetValueOrDefault());
             }
             else
             {
-                writer.WriteRaw(fallback);
-            }
-        }
-
-        protected override void WriteImpl(in MessageWriter writer)
-        {
-            writer.WriteHeader(Command, ArgCount);
-            writer.Write(Key);
-            if (request.IsReversed)
-            {
-                AddIndex(writer, request.End, "$1\r\n+\r\n"u8);
-                AddIndex(writer, request.Start, "$1\r\n-\r\n"u8);
-            }
-            else
-            {
-                AddIndex(writer, request.Start, "$1\r\n-\r\n"u8);
-                AddIndex(writer, request.End, "$1\r\n+\r\n"u8);
-            }
-            var pCount = request.Count;
-            for (int i = 0; i < pCount; i++)
-            {
-                request[i].WriteTo(in writer);
-            }
-
-            if (request.IsIntersection) writer.WriteRaw("$3\r\nAND\r\n"u8);
-            if (request.IsCaseInsensitive) writer.WriteRaw("$6\r\nNOCASE\r\n"u8);
-            if (request.IncludeValues) writer.WriteRaw("$10\r\nWITHVALUES\r\n"u8);
-            var limit = request.Limit;
-            if (limit.HasValue)
-            {
-                writer.WriteRaw("$5\r\nLIMIT\r\n"u8);
-                writer.WriteBulkString(limit.GetValueOrDefault());
+                handler.AppendFormatted(isStart ? RespLiterals.RangeStart : RespLiterals.RangeEnd);
             }
         }
     }

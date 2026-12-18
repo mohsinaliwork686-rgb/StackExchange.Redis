@@ -1,4 +1,4 @@
-using Xunit;
+﻿using Xunit;
 
 namespace StackExchange.Redis.Tests.ResultProcessorUnitTests;
 
@@ -16,12 +16,12 @@ public class Bless(ITestOutputHelper log) : ResultProcessorUnitTest(log)
     [InlineData("*2\r\n$6\r\nIN-RAM\r\n$8\r\nNO-EVICT\r\n", BlessFlags.NoEvict)]
     [InlineData("*1\r\n$8\r\nno-evict\r\n", BlessFlags.None)] // the server's token is upper-case; don't guess
     public void BlessFlags_Valid(string resp, BlessFlags expected)
-        => Assert.Equal(expected, Execute(resp, ResultProcessor.BlessFlags));
+        => Assert.Equal(expected, Execute(resp, Keys.BlessFlagsHandler.Instance));
 
     [Theory]
     [InlineData("*-1\r\n")]
     [InlineData("$-1\r\n")]
     [InlineData("$8\r\nNO-EVICT\r\n")]
     [InlineData(":1\r\n")]
-    public void BlessFlags_Invalid(string resp) => ExecuteUnexpected(resp, ResultProcessor.BlessFlags);
+    public void BlessFlags_Invalid(string resp) => ExecuteUnexpected(resp, Keys.BlessFlagsHandler.Instance);
 }

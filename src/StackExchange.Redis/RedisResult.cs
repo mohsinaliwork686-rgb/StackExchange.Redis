@@ -106,8 +106,8 @@ namespace StackExchange.Redis
         /// <summary>
         /// Designed to be usable outside of the IO-processing pipeline: the buffers are standalone, etc.
         /// </summary>
-        internal static bool TryCreate(PhysicalConnection? connection, ref RespReader reader, [NotNullWhen(true)] out RedisResult? redisResult)
-            => TryCreate(new CreateState(connection, 0), ref reader, out redisResult);
+        internal static bool TryCreate(ref RespReader reader, [NotNullWhen(true)] out RedisResult? redisResult)
+            => TryCreate(0, ref reader, out redisResult);
 
         /// <summary>
         /// The deepest nesting of aggregates materialized as a <see cref="RedisResult"/>. Materializing recurses per level,
@@ -116,15 +116,8 @@ namespace StackExchange.Redis
         /// </summary>
         internal const int MaxNestingDepth = 512;
 
-        private readonly struct CreateState(PhysicalConnection? connection, int depth)
+        private static bool TryCreate(int depth, ref RespReader reader, [NotNullWhen(true)] out RedisResult? redisResult)
         {
-            public readonly PhysicalConnection? Connection = connection;
-            public readonly int Depth = depth;
-        }
-
-        private static bool TryCreate(CreateState state, ref RespReader reader, [NotNullWhen(true)] out RedisResult? redisResult)
-        {
-            var connection = state.Connection;
             reader.MovePastBof();
             try
             {
@@ -155,17 +148,17 @@ namespace StackExchange.Redis
                         return true;
                     }
 
-                    if (state.Depth >= MaxNestingDepth)
+                    if (depth >= MaxNestingDepth)
                     {
                         throw new InvalidOperationException("RESP protocol failure: reply nested too deeply");
                     }
 
-                    var child = new CreateState(connection, state.Depth + 1);
+                    var childDepth = depth + 1;
                     var arr = reader.ReadPastArray(
-                        ref child,
-                        static (ref CreateState childState, ref RespReader r) =>
+                        ref childDepth,
+                        static (ref int d, ref RespReader r) =>
                         {
-                            if (!TryCreate(childState, ref r, out var result))
+                            if (!TryCreate(d, ref r, out var result))
                             {
                                 return null!; // Will be caught by null check below
                             }
@@ -186,11 +179,10 @@ namespace StackExchange.Redis
                 redisResult = null;
                 return false;
             }
-            catch (Exception ex)
+            catch
             {
-                connection?.OnInternalError(ex);
                 redisResult = null;
-                return false; // will be logged as a protocol fail by the processor
+                return false; // the caller reports an unreadable reply as a protocol failure
             }
         }
 

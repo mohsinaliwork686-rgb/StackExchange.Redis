@@ -673,7 +673,7 @@ public partial class ConnectionMultiplexer
 
         if (await GetConfiguredPrimaryForServiceAsync(serviceName).ForAwait() is not EndPoint reported) return;
         if (connection.TryResolveServerEndPoint(reported) is { IsConnected: true, IsReplica: true } replica
-            && await replica.CheckInfoReplicationAsync().ForAwait())
+            && connection.ConnectionsIfCreated?.TryRefreshRole(replica.EndPoint) == true)
         {
             return;
         }
