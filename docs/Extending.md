@@ -181,7 +181,7 @@ Getting this wrong is invisible on a single non-clustered server with no key pre
 
 ### Reading the reply
 
-If the result type is one the client already knows - `RedisValue`, `long`, `bool`, `double`, `string`, `ReadOnlyLease<T>`, `RespResult` - name it and you are done:
+If the result type is one the client already knows, name it and you are done. That covers `RedisValue`, `long`, `bool`, `double`, `string` and `RespResult`, arrays and `ReadOnlyLease<T>`s of the common element types (`long`, `double`, `RedisValue` and others), and `RedisResult`:
 
 ```csharp
 => contoso.Context.SendAsync<RedisValue>($"{Substr}{key}{start}{end}", flags, cancellationToken: cancellationToken);
@@ -202,6 +202,10 @@ private sealed class LengthHandler : IRespHandler<int>
 ```
 
 A singleton, not a lambda: the handler is stateless, so one instance serves every call and the send allocates nothing for it.
+
+When the reply is a list of your own type, read it into a lease. `ReadOnlyLease<T>.Rent(count, out var target)` hands you pooled storage to fill. The storage is not cleared, so write every element, and dispose the lease if filling it throws.
+
+`RedisResult` is for a reply whose shape you can't know in advance, such as a command that returns a document. It reads the whole reply into objects. For any reply with a known shape, a handler of your own is both cheaper and better typed. If you need a `RedisResult` for just one part of a reply, call `reader.ReadRedisResult()` inside your handler.
 
 `RespReader` gives you the reply where it landed - `ReadInt64()`, `ReadRedisValue()`, `ReadString()`, `CopyTo(Span<byte>)`, `CopyTo(Span<char>, Encoding?)` for text without a `string`, and `ScalarChunks()` when you want the bytes as they arrived. Test the shape of a reply with `IsScalar`/`IsAggregate`/`IsNull` rather than comparing `Prefix` to a literal: RESP2 and RESP3 spell the same reply differently, and the category tests cover both.
 
@@ -277,15 +281,60 @@ It returns the task `IDatabaseAsync`'s own methods would: it carries the databas
 
 `Blocking()` for the synchronous methods and `AsTask` for the `Task` ones are the two halves of serving a legacy surface from a group.
 
-### Announcing your library
+### Several commands on one server
 
-Redis records which client library each connection belongs to (`CLIENT SETINFO lib-name`, shown in `CLIENT LIST`). To add your library's name to it, call `AddLibraryNameSuffix` on the multiplexer - which a context exposes:
+Some conversations have to stay on one server: a cursor that only the node which created it knows about, say, or a read that must follow a write to the same replica. Each send is routed on its own - by its keys, or to any suitable server if it has none - so on a cluster consecutive commands can land on different nodes. Pin the context first, with `WithServerFor`:
 
 ```csharp
-db.Context.Multiplexer?.AddLibraryNameSuffix("Contoso");
+var pinned = contoso.Context.WithServerFor(RedisKey.Null, flags); // no key: any server the flags allow
+var cursor = await new ContosoCommands(pinned).OpenCursorAsync(...);
+// ... later commands through `pinned` reach the same node
 ```
 
-It is idempotent and applies to every connection, including ones made later, so once per multiplexer is enough - not once per command: each call takes a lock to find out it has nothing to do. `Multiplexer` is `null` for a context with no multiplexer behind it (a test fake, say); for a multi-group connection it is the group, so the suffix reaches every member.
+The server is chosen exactly as a send would choose it: by the key's slot (after any key prefix), and by the flags for primary or replica (`PreferReplica`, `DemandReplica`, ...). Pass `RedisKey.Null` when the conversation has no key. The pinned context keeps everything else - the database, the key prefix, `Blocking()` - so the synchronous and `Task` forms above work through it unchanged. A pinned send does not follow a `MOVED` or retry elsewhere: if the node goes away, so does the conversation, which is what a server-side cursor needs. A batch or transaction is returned as it is, because it routes when it is executed, not per command.
+
+### Announcing your library
+
+Redis records which client library each connection belongs to (`CLIENT SETINFO`, shown in `CLIENT LIST` as `lib-name` and `lib-ver`). A library built on this one can report itself beside it - never in place of it, so the server still sees which StackExchange.Redis version is connecting. Which of the two ways to use depends on how your library meets the connection.
+
+Either way, describe your library once, as a `ClientLibrary` in a static field. Its constructor applies the rules - what the server accepts, and `/`, which separates libraries, becoming `-` - so reporting it later is only a lookup. Give it a version, or a type from your assembly to take the version from (its file version, else its assembly version, as for this library's own):
+
+```csharp
+private static readonly ClientLibrary Library = new("NRedisStack", typeof(SearchCommands));
+```
+
+**Your library is handed a connection, or a database from it** - a command library such as NRedisStack. Report yourself from wherever you first see the multiplexer:
+
+```csharp
+public static RespSearch Search(this IDatabase db)
+{
+    db.Multiplexer.TryAddLibrary(Library);
+    // ...
+}
+// lib-name SE.Redis/NRedisStack, lib-ver 4.0.0/1.2.0
+```
+
+The first call does the work; every later call with the same instance is a lock-free lookup that changes nothing and returns `true`, so calling it on each use is fine - there is no need for a static "already done" flag, which would be wrong anyway once a process has more than one multiplexer. It returns `false` for a multiplexer this library did not make (a test double, say).
+
+**Your library configures the connection** - for example, a package that sets up Entra ID authentication, which runs before any multiplexer exists. Ship an options provider and override `AdditionalLibraries`; the libraries it lists are reported from the very first handshake, with no call to make:
+
+```csharp
+public class ContosoOptionsProvider : AzureOptionsProvider
+{
+    private static readonly ClientLibrary Library = new("Contoso.Redis", typeof(ContosoOptionsProvider));
+
+    public override IEnumerable<ClientLibrary> AdditionalLibraries => [.. base.AdditionalLibraries, Library];
+}
+// lib-name SE.Redis/Contoso.Redis, lib-ver 4.0.0/3.1.0
+```
+
+Call the base and add to it, so that a provider derived from another keeps what that one reports.
+
+Either way, every connection is told, including those made later and those that reconnect, and on a connection group every member, including members added later. Several libraries are listed in name order, with their versions in the same order; the first version given for a name is the one reported.
+
+Do not send `CLIENT SETINFO` yourself: it reaches one connection, and the next handshake on that connection puts this library's name back.
+
+`AddLibraryNameSuffix` remains for a usage marker with no version (`SE.Redis-DC`); suffixes follow the libraries (`SE.Redis/Contoso-DC`).
 
 ### What you do not have to do
 

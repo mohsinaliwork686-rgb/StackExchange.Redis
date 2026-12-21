@@ -1249,7 +1249,7 @@ namespace StackExchange.Redis
                     endpoint,
                     subscription ? null : _multiplexer.ClientCache,
                     _multiplexer.GetFullLibraryName(),
-                    ServerEndPoint.ClientInfoSanitize(Utils.GetLibVersion()),
+                    _multiplexer.GetFullLibraryVersion(),
                     refusal.Record,
                     cancellationToken,
                     server: server,
@@ -1609,7 +1609,7 @@ namespace StackExchange.Redis
             // the worker is written too late to be seen by the thing it exists to hold back.
             if (holdPublishes)
             {
-                _settling[endpoint] = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _settling.Set(endpoint, new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously));
             }
 
             ThreadPool.QueueUserWorkItem(
@@ -1668,7 +1668,8 @@ namespace StackExchange.Redis
             public bool HoldsPublishes => holdPublishes;
         }
 
-        private readonly ConcurrentDictionary<EndPoint, TaskCompletionSource<bool>> _settling = new();
+        // asked IsEmpty on every publish (SubscriptionsSettling) and empty nearly always: see SparseConcurrentMap
+        private readonly SparseConcurrentMap<EndPoint, TaskCompletionSource<bool>> _settling = new();
 
         /// <summary>Release anything held back waiting for this endpoint's subscriptions.</summary>
         /// <param name="endpoint">The endpoint whose subscriptions are back on the wire.</param>
@@ -2620,6 +2621,7 @@ namespace StackExchange.Redis
 
         /// <summary>Re-announce the library name on every connection the core already has.</summary>
         /// <param name="libraryName">The name to report, suffixes included.</param>
+        /// <param name="libraryVersion">The version to report as well, when it has changed; otherwise <see langword="null"/>.</param>
         /// <remarks>
         /// <b>The other half of <c>ConnectionMultiplexer.AddLibraryNameSuffix</c>.</b> A suffix added after
         /// connecting has to reach the connections that are already up, and the v3 retro-fix went through
@@ -2632,7 +2634,7 @@ namespace StackExchange.Redis
         /// them too, and an unnamed one there is exactly as unhelpful.
         /// </para>
         /// </remarks>
-        internal void SetLibraryName(string libraryName)
+        internal void SetLibraryName(string libraryName, string? libraryVersion = null)
         {
             if (string.IsNullOrWhiteSpace(libraryName)) return;
             if (!_multiplexer.CommandMap.IsAvailable(RedisCommand.CLIENT)) return;
@@ -2650,6 +2652,12 @@ namespace StackExchange.Redis
                     _ = context.SendAsync(
                         $"{RedisCommand.CLIENT}{RedisLiterals.SETINFO}{RedisLiterals.lib_name}{libraryName.AsRedisValue()}",
                         CommandFlags.FireAndForget);
+                    if (libraryVersion is { Length: > 0 })
+                    {
+                        _ = context.SendAsync(
+                            $"{RedisCommand.CLIENT}{RedisLiterals.SETINFO}{RedisLiterals.lib_ver}{libraryVersion.AsRedisValue()}",
+                            CommandFlags.FireAndForget);
+                    }
                 }
                 catch
                 {
