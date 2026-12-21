@@ -386,6 +386,23 @@ namespace StackExchange.Redis
         internal RedisKey PrefixKey(in RedisKey key)
             => _keyPrefix is { Length: > 0 } && !key.IsNull ? RedisKey.WithPrefix(_keyPrefix, key) : key;
 
+        /// <summary>A key the server named in a reply, as the caller knows it: the context's prefix removed.</summary>
+        /// <param name="key">The key as the server named it.</param>
+        /// <remarks>
+        /// The inverse of <see cref="PrefixKey"/>, for replies that say which key answered (<c>LMPOP</c>, <c>BLPOP</c>,
+        /// <c>ZMPOP</c>, a multi-stream <c>XREAD</c>). A prefixed context is meant to be invisible to its caller, which
+        /// it is not if a key goes in as <c>"q"</c> and comes back as <c>"tenant:q"</c>. A key that does not carry the
+        /// prefix is returned as it is: the server named something outside this context's keyspace, and saying so
+        /// truthfully beats inventing a key.
+        /// </remarks>
+        internal RedisKey UnprefixKey(in RedisKey key) => KeyPrefixReplies.Unprefix(key, _keyPrefix);
+
+        /// <summary>Whether replies naming keys need <see cref="UnprefixKey"/> at all.</summary>
+        internal bool HasKeyPrefix => _keyPrefix is { Length: > 0 };
+
+        /// <summary>The key prefix as the array it is held in, for a reply that strips it later; null for none.</summary>
+        internal byte[]? KeyPrefixBytes => _keyPrefix is { Length: > 0 } ? _keyPrefix : null;
+
         /// <summary>The prefix applied to channels written through this context.</summary>
         /// <remarks>
         /// Held as a <b>service</b> rather than a field. As a field it was a <see cref="RedisChannel"/> -

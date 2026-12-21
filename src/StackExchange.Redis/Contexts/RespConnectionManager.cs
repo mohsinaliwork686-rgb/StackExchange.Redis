@@ -34,7 +34,7 @@ namespace StackExchange.Redis
     /// that suite knows far more about what this library must do than any test written alongside the core.
     /// </para>
     /// </remarks>
-    internal sealed class RespConnectionManager : IAsyncDisposable
+    internal sealed partial class RespConnectionManager : IAsyncDisposable
     {
         private readonly ConnectionMultiplexer _multiplexer;
         private readonly RespTopology _topology;
@@ -2397,7 +2397,19 @@ namespace StackExchange.Redis
                 }
             }
 
-            if (pending is null) return recycled;
+            // leased connections: the pooled ones are re-authenticated here and awaited; those in use get AUTH queued on
+            // their own connection and are counted as issued, since one may be blocked for as long as its caller asked
+            foreach (var pair in _leasePools)
+            {
+                recycled += pair.Value.Reauthenticate(
+                    context => string.IsNullOrWhiteSpace(user)
+                        ? context.Render($"{RedisCommand.AUTH}{password}")
+                        : context.Render($"{RedisCommand.AUTH}{user}{password}"),
+                    flags,
+                    pending ??= new());
+            }
+
+            if (pending is null || pending.Count == 0) return recycled;
 
             var succeeded = recycled;
             Exception? firstFailure = null;
@@ -2436,6 +2448,14 @@ namespace StackExchange.Redis
         /// </remarks>
         internal void MirrorAuthToSubscription(EndPoint endpoint, string command, ICollection<object>? args, CommandFlags flags)
         {
+            if (endpoint is not null && LeasePoolIfCreated(endpoint) is { } leases)
+            {
+                // the same AUTH, onto that server's leased connections; nothing awaits it, as nothing awaits the subscription's
+                var leaseArgs = args is null || args.Count == 0 ? [] : new object[args.Count];
+                args?.CopyTo(leaseArgs, 0);
+                leases.Reauthenticate(context => RespAdHoc.Render(context, command, leaseArgs), flags, awaited: null);
+            }
+
             if (endpoint is null
                 || !_subscriptions.TryGetValue(endpoint, out var subscription)
                 || !subscription.IsConnectedNow
@@ -2501,7 +2521,7 @@ namespace StackExchange.Redis
         }
 
         // a named type rather than a tuple: the library must not reference System.ValueTuple (see SanityCheckTests)
-        private readonly struct PendingAuth(Task task, EndPoint endpoint, ConnectionType type)
+        internal readonly struct PendingAuth(Task task, EndPoint endpoint, ConnectionType type)
         {
             public Task Task { get; } = task;
 
@@ -3091,6 +3111,7 @@ namespace StackExchange.Redis
             var timeout = _multiplexer.AsyncTimeoutMilliseconds;
             foreach (var pair in _endpoints) pair.Value.OnHeartbeat(timeout);
             foreach (var pair in _subscriptions) pair.Value.OnHeartbeat(timeout);
+            OnLeaseHeartbeat();
 
             // The periodic role re-read the shipped bridge made on its heartbeat (CheckInfoReplication, paced by
             // ConfigCheckSeconds with the exponential ramp a suspected failover forces). A node demoted in place
@@ -3155,6 +3176,7 @@ namespace StackExchange.Redis
             // the life of the process. With a multiplexer per test, that is the server's client limit.
             foreach (var executor in _endpoints.Values) await DisposeQuietlyAsync(executor).ConfigureAwait(false);
             foreach (var executor in _subscriptions.Values) await DisposeQuietlyAsync(executor).ConfigureAwait(false);
+            DisposeLeases();
 
             _subscriptions.Clear();
 
