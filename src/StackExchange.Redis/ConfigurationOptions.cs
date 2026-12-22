@@ -156,6 +156,7 @@ namespace StackExchange.Redis
                 AllowAdmin = "allowAdmin",
                 AsyncTimeout = "asyncTimeout",
                 ChannelPrefix = "channelPrefix",
+                KeyPrefix = "keyPrefix",
                 ConfigChannel = "configChannel",
                 ConfigCheckSeconds = "configCheckSeconds",
                 TopologyRefreshSeconds = "topologyRefreshSeconds",
@@ -203,6 +204,7 @@ namespace StackExchange.Redis
                 AllowAdmin,
                 AsyncTimeout,
                 ChannelPrefix,
+                KeyPrefix,
                 ClientName,
                 ConfigChannel,
                 ConfigCheckSeconds,
@@ -443,7 +445,10 @@ namespace StackExchange.Redis
         /// </summary>
         public Action<EndPoint, ConnectionType, Socket>? BeforeSocketConnect { get; set; }
 
-        internal Func<ConnectionMultiplexer, Action<string>, Task> AfterConnectAsync => Defaults.AfterConnectAsync;
+        // the interface overload is the entry point; its default forwards to the shipped ConnectionMultiplexer one,
+        // so a provider that overrides either (or both) is honoured
+        internal Task AfterConnectAsync(ConnectionMultiplexer multiplexer, Action<string> log)
+            => Defaults.AfterConnectAsync((IConnectionMultiplexer)multiplexer, log);
 
         /// <summary>
         /// Gets or sets whether connect/configuration timeouts should be explicitly notified via a TimeoutException.
@@ -505,6 +510,17 @@ namespace StackExchange.Redis
         /// Automatically encodes and decodes channels.
         /// </summary>
         public RedisChannel ChannelPrefix { get; set; }
+
+        /// <summary>
+        /// A prefix applied to every key sent through this connection's databases, as if
+        /// <c>WithKeyPrefix</c> had been called on each of them; <c>keyPrefix=</c> in a configuration string.
+        /// </summary>
+        /// <remarks>
+        /// Keys only: channels have <see cref="ChannelPrefix"/>, which is separate. This is new in 4.0, so the
+        /// <c>KeyPrefixChannels</c> compatibility flag for <c>WithKeyPrefix</c> does not apply to it. Server-scoped commands (<c>IServer</c>, such as <c>KEYS</c> and <c>SCAN</c>) are not
+        /// prefixed, and see the full key names. A further <c>WithKeyPrefix</c> appends to this one.
+        /// </remarks>
+        public RedisKey KeyPrefix { get; set; }
 
         /// <summary>
         /// A Boolean value that specifies whether the certificate revocation list is checked during authentication.
@@ -1292,6 +1308,7 @@ namespace StackExchange.Redis
             CertificateSelectionCallback = CertificateSelectionCallback,
             ConnectionAttemptCompletedHandler = ConnectionAttemptCompletedHandler,
             ChannelPrefix = ChannelPrefix.Clone(),
+            KeyPrefix = KeyPrefix,
 #pragma warning disable CS0618 // Type or member is obsolete
             SocketManager = SocketManager,
 #pragma warning restore CS0618 // Type or member is obsolete
@@ -1405,6 +1422,7 @@ namespace StackExchange.Redis
             Append(sb, OptionKeys.AbortOnConnectFail, OptionFlags.AbortOnConnectFailHasValue, OptionFlags.AbortOnConnectFailValue);
             Append(sb, OptionKeys.ResolveDns, OptionFlags.ResolveDnsHasValue, OptionFlags.ResolveDnsValue);
             Append(sb, OptionKeys.ChannelPrefix, (string?)ChannelPrefix);
+            Append(sb, OptionKeys.KeyPrefix, (string?)KeyPrefix);
             Append(sb, OptionKeys.ConnectRetry, OptionFlags.ConnectRetryHasValue, in connectRetry);
             Append(sb, OptionKeys.Proxy, OptionFlags.ProxyHasValue, in proxy);
             Append(sb, OptionKeys.ConfigCheckSeconds, OptionFlags.ConfigCheckSecondsHasValue, in configCheckSeconds);
@@ -1534,6 +1552,7 @@ namespace StackExchange.Redis
             CertificateValidation = null;
             BeforeSocketConnect = null;
             ChannelPrefix = default;
+            KeyPrefix = default;
             LibraryName = null;
 #pragma warning disable CS0618 // Type or member is obsolete
             SocketManager = null;
@@ -1618,6 +1637,9 @@ namespace StackExchange.Redis
                             break;
                         case OptionKeys.ChannelPrefix:
                             ChannelPrefix = RedisChannel.Literal(value);
+                            break;
+                        case OptionKeys.KeyPrefix:
+                            KeyPrefix = value;
                             break;
                         case OptionKeys.ConfigChannel:
                             ConfigurationChannel = value;
