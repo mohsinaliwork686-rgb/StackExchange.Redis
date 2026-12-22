@@ -1051,6 +1051,7 @@ namespace StackExchange.Redis
             var body = RespPayloadOperation.Rent();
             body.Attach(request.Span, request.Flags, cancellationToken, request.Prefix, _requestBufferPool);
             body.Slot = request.Slot;
+            body.KeyMarks = request.RelativeKeyMarks;
             body.Command = request.Command;
             body.Observer = this;
             body.Database = Database;
@@ -1439,6 +1440,7 @@ namespace StackExchange.Redis
                 operation.Database,
                 operation.Diagnostics.CreatedDateTime,
                 operation.Diagnostics.CreatedTimestamp);
+            profile.CopyRequestFrom(previous); // the same request, re-sent
             profile.SetEnqueued(null);
             operation.Profile = profile;
         }
@@ -2255,6 +2257,7 @@ namespace StackExchange.Redis
 
             var operation = rented ?? RespPayloadOperation.Rent();
             operation.Attach(in request, cancellationToken, _requestBufferPool);
+            operation.KeyMarks = request.RelativeKeyMarks;
             operation.Database = database;
             operation.Command = request.Command;
             operation.Observer = this;

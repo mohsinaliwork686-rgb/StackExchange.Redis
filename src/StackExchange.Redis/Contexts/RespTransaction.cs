@@ -233,6 +233,7 @@ namespace StackExchange.Redis
             operation.Attach(request.Span, request.Flags, cancellationToken, pool: RequestBufferPool);
             operation.Diagnostics.Status = RespCommandStatus.WaitingInBacklog;
             operation.Slot = request.Slot;
+            operation.KeyMarks = request.RelativeKeyMarks;
             operation.Command = request.Command; // RoutingFlags asks whether any queued command is primary-only
             operation.Database = Database;
 
@@ -962,6 +963,13 @@ namespace StackExchange.Redis
             get => Diagnostics.HostState as Profiling.ProfiledCommand;
             set => Diagnostics.HostState = value;
         }
+
+        /// <inheritdoc/>
+        /// <remarks>EXEC names no key, so there is nothing to read; v3 reported it as the bare command too.</remarks>
+        ReadOnlyMemory<byte> IProfiledOperation.ProfiledRequest => default;
+
+        /// <inheritdoc/>
+        ulong IProfiledOperation.ProfiledKeyMarks => 0;
 
         /// <inheritdoc/>
         protected override void OnSent() => Profile?.SetRequestSent();
