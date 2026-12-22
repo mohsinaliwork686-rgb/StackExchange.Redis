@@ -57,7 +57,7 @@ public class BatchReplicaRoutingTests(ITestOutputHelper log)
         }
     }
 
-    private static Task Within(Task task) => task.WaitAsync(TimeSpan.FromSeconds(10));
+    private static Task Within(Task task) => task.WithTimeout(10_000);
 
     [Theory]
     [InlineData(CommandFlags.DemandReplica)]
