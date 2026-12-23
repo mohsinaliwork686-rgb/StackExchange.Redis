@@ -241,16 +241,31 @@ public class BatchReplicaRoutingUnitTests
         {
             _topology.OnServerType(ServerType.Cluster);
             _topology.SetSlotRange(0, ServerSelectionStrategy.TotalSlots - 1, new IPEndPoint(IPAddress.Loopback, 6379)); // "there is a map"
-            Batch = new RespOperationBatchExecutor(new RespMultiplexerExecutor(
-                _topology, (slot, _, flags) => At(slot, flags), (_, flags) => At(ServerSelectionStrategy.NoSlot, flags)));
-            Context = new RespDatabaseContext(new RespContext(serverType: ServerType.Cluster).WithTopology(_topology).WithExecutor(Batch));
+            var router = new RespMultiplexerExecutor(
+                _topology, (slot, _, flags) => Resolve(slot, flags), (_, flags) => Resolve(ServerSelectionStrategy.NoSlot, flags));
+            Batch = new RespOperationBatchExecutor(router);
+            Context = ContextOver(Batch);
+            Single = ContextOver(router);
         }
+
+        private RespDatabaseContext ContextOver(RespExecutorBase executor)
+            => new(new RespContext(serverType: ServerType.Cluster).WithTopology(_topology).WithExecutor(executor));
 
         public RespOperationBatchExecutor Batch { get; }
 
+        /// <summary>Queues into <see cref="Batch"/>.</summary>
         public RespDatabaseContext Context { get; }
 
+        /// <summary>The same cluster without the batch.</summary>
+        public RespDatabaseContext Single { get; }
+
+        /// <summary>Whether there is no replica to select, so that one that is demanded resolves to nothing.</summary>
+        public bool NoReplicas { get; set; }
+
         public Dictionary<string, Endpoint> Endpoints { get; } = [];
+
+        private Endpoint? Resolve(int slot, CommandFlags flags)
+            => NoReplicas && CommandFlagsInternal.GetPrimaryReplicaFlags(flags) == CommandFlags.DemandReplica ? null : At(slot, flags);
 
         // an endpoint per slot and preference
         public Endpoint At(int slot, CommandFlags flags)
@@ -297,6 +312,45 @@ public class BatchReplicaRoutingUnitTests
         connected.SetResult(true);
         await execute;
         Assert.Equal("*2|$3|GET|$1|a|", cluster.RunFor("a", CommandFlags.DemandReplica));
+    }
+
+    [Fact]
+    public async Task ADemandedReplicaThatIsNotThereIsReportedAsForASingleSend()
+    {
+        var cluster = new Cluster { NoReplicas = true };
+        var single = await Assert.ThrowsAsync<RedisConnectionException>(async () => await cluster.Single.Strings.GetAsync("a", CommandFlags.DemandReplica));
+
+        var read = cluster.Context.Strings.GetAsync("a", CommandFlags.DemandReplica).AsTask();
+        _ = cluster.Context.Strings.SetAsync("a", "1");
+        await cluster.Batch.ExecuteAsync();
+
+        var ex = await Assert.ThrowsAsync<RedisConnectionException>(() => read.WithTimeout(10_000));
+        Assert.Equal(single.Message, ex.Message);
+        Assert.Equal(single.FailureType, ex.FailureType);
+        Assert.Equal("*3|$3|SET|$1|a|$1|1|", cluster.RunFor("a", CommandFlags.None)); // the rest is still sent
+    }
+
+    [Fact]
+    public async Task AReplicaThatCannotTakeTheRunIsNotReportedAsMissing()
+    {
+        var cluster = new Cluster();
+        cluster.At(ServerSelectionStrategy.GetHashSlot("a"), CommandFlags.DemandReplica).Connected = Task.FromResult(false);
+
+        var read = cluster.Context.Strings.GetAsync("a", CommandFlags.DemandReplica).AsTask();
+        await cluster.Batch.ExecuteAsync();
+
+        var ex = await Assert.ThrowsAsync<RedisConnectionException>(() => read.WithTimeout(10_000));
+        Assert.Contains("cannot write a batch as one contiguous run", ex.Message);
+    }
+
+    [Fact]
+    public async Task AnUntypedCommandThatIsRefusedIsNotQueued()
+    {
+        var cluster = new Cluster();
+        using var request = cluster.Context.Raw.Render($"{RedisCommand.SET}{(RedisKey)"a"}{(RedisValue)"1"}").Detach();
+
+        await Assert.ThrowsAsync<RedisCommandException>(async () => await cluster.Batch.SendAsync(request.WithFlags(CommandFlags.DemandReplica)));
+        Assert.Equal(0, cluster.Batch.Count);
     }
 
     [Theory]

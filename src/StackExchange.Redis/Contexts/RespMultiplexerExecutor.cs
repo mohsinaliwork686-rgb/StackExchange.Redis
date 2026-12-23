@@ -440,8 +440,11 @@ namespace StackExchange.Redis
             CommandFlagsInternal.ThrowIfPreferAnyCombined(request.Flags);
         }
 
-        private static RespExecutorBase ThrowNoEndpoint()
-            => throw new RedisConnectionException(
+        private static RespExecutorBase ThrowNoEndpoint() => throw NoEndpoint();
+
+        /// <summary>The fault for a command that nothing can serve; shared with the batch, which faults a group with it.</summary>
+        internal static RedisConnectionException NoEndpoint()
+            => new(
                 ConnectionFailureType.UnableToResolvePhysicalConnection,
                 CommandFlags.CommandRetryNever,
                 "No endpoint is available to serve this command.",

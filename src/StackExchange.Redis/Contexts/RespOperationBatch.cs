@@ -153,6 +153,7 @@ namespace StackExchange.Redis
         /// </remarks>
         public override ValueTask<RespPayload> SendAsync(RespRequest request, CancellationToken cancellationToken = default)
         {
+            RespMultiplexerExecutor.ThrowIfPreferenceRefused(in request);
             var operation = RespPayloadOperation.Rent();
             return Enqueue(operation, in request, cancellationToken) ? new ValueTask<RespPayload>(operation, operation.Token) : default;
         }
@@ -181,9 +182,11 @@ namespace StackExchange.Redis
             RespRequest request, IRespHandler<TResult> handler, CancellationToken cancellationToken)
         {
             if (typeof(TResult) == typeof(RespPayload)) return RespExecutor.AwaitUncached(this, request, handler, cancellationToken);
-            var operation = RespPayloadOperation<TResult>.Rent(handler, this);
+            RespPayloadOperation<TResult> operation;
             try
             {
+                RespMultiplexerExecutor.ThrowIfPreferenceRefused(in request);
+                operation = RespPayloadOperation<TResult>.Rent(handler, this);
                 if (!Enqueue(operation, in request, cancellationToken)) return new ValueTask<TResult>(default(TResult)!);
             }
             catch (Exception ex)
@@ -204,9 +207,11 @@ namespace StackExchange.Redis
         /// <inheritdoc/>
         internal override ValueTask SendVoidAsync(RespRequest request, IRespHandler<bool> handler, CancellationToken cancellationToken)
         {
-            var operation = RespPayloadOperation<bool>.Rent(handler, this);
+            RespPayloadOperation<bool> operation;
             try
             {
+                RespMultiplexerExecutor.ThrowIfPreferenceRefused(in request);
+                operation = RespPayloadOperation<bool>.Rent(handler, this);
                 if (!Enqueue(operation, in request, cancellationToken)) return default;
             }
             catch (Exception ex)
@@ -228,12 +233,14 @@ namespace StackExchange.Redis
         internal override bool CopiesRequestOnSend => true;
 
         /// <summary>Attach the request to the operation and queue it for the run.</summary>
+        /// <remarks>
+        /// The caller has already asked <see cref="RespMultiplexerExecutor.ThrowIfPreferenceRefused"/>: before it rented
+        /// the operation, and not at dispatch, because a refusal is that command's own fault and the others in its group
+        /// are still good.
+        /// </remarks>
         /// <returns>False if the command is fire-and-forget, and so already answered.</returns>
         private bool Enqueue(RespPayloadOperation operation, in RespRequest request, CancellationToken cancellationToken)
         {
-            // here, not at dispatch: this command's own fault, and the others in its group are still good
-            RespMultiplexerExecutor.ThrowIfPreferenceRefused(in request);
-
             // marked as the router marks a single send, so a replica that is still loading can hand it on
             var flags = request.Flags;
             if (Preference(request.Command, flags) != CommandFlags.None && _inner.ChoosesEndpoint) flags |= CommandFlagsInternal.RoutedFlag;
@@ -486,10 +493,19 @@ namespace StackExchange.Redis
                 return true;
             }
 
+            if (target is null)
+            {
+                // nowhere to send it - a replica was demanded and none is available, say - so the answer is the one a
+                // single send gets. The fault below is for a target that could not take the run
+                var none = RespMultiplexerExecutor.NoEndpoint();
+                foreach (var (operation, token) in group) operation.TrySetException(token, none, definite: true);
+                return true;
+            }
+
             // waits for a connection, and for any write claim to clear, rather than declining. A batch
             // that arrived before the first connect completed is EARLY, not unservable, and failing it
             // was a real defect: the existing BatchTests caught it the moment they ran on the core.
-            if (target is not null && !await target.PrepareRunAsync().ConfigureAwait(false)) target = null;
+            if (!await target.PrepareRunAsync().ConfigureAwait(false)) target = null;
 
             // readying the connection is the one pause between the last check and the write
             if (cancellationToken.IsCancellationRequested)
